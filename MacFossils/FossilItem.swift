@@ -11,6 +11,7 @@ enum FossilCategory: String, CaseIterable, Identifiable {
     case preferences = "Preferences"
     case caches = "Caches"
     case containers = "Containers"
+    case groupContainers = "Group Containers"
     case savedState = "Saved Application State"
     case logs = "Logs"
     case cronJobs = "Cron Jobs"
@@ -26,7 +27,7 @@ enum FossilCategory: String, CaseIterable, Identifiable {
         case .launchDaemons: return "gearshape.2.fill"
         case .preferences: return "slider.horizontal.3"
         case .caches: return "internaldrive.fill"
-        case .containers: return "shippingbox.fill"
+        case .containers, .groupContainers: return "shippingbox.fill"
         case .savedState: return "clock.arrow.circlepath"
         case .logs: return "doc.text.fill"
         case .cronJobs: return "calendar.badge.clock"
@@ -42,7 +43,7 @@ enum FossilCategory: String, CaseIterable, Identifiable {
         case .launchDaemons: return .systemRed
         case .preferences: return .systemTeal
         case .caches: return .systemGreen
-        case .containers: return .systemIndigo
+        case .containers, .groupContainers: return .systemIndigo
         case .savedState: return .systemBrown
         case .logs: return .systemGray
         case .cronJobs: return .systemYellow
@@ -51,10 +52,11 @@ enum FossilCategory: String, CaseIterable, Identifiable {
     }
 }
 
-enum FossilStatus {
-    case orphan
-    case stale
-    case unknown
+enum FossilStatus: String {
+    case orphan = "Likely orphaned"
+    case installed = "Owner present"
+    case unknown = "Unclear ownership"
+    case referenced = "Referenced data"
 }
 
 enum FossilAction {
@@ -64,7 +66,7 @@ enum FossilAction {
 }
 
 enum FossilRisk: String {
-    case safe = "Safe"
+    case safe = "Lower risk"
     case caution = "Caution"
     case review = "Review"
     
@@ -85,6 +87,31 @@ enum FossilRisk: String {
     }
 }
 
+enum CleanupRecommendation: String, CaseIterable {
+    case candidate = "Cleanup candidate"
+    case review = "Check first"
+    case keep = "Keep"
+    case unclear = "Unclear"
+
+    var icon: String {
+        switch self {
+        case .candidate: return "checkmark.circle.fill"
+        case .review: return "exclamationmark.triangle.fill"
+        case .keep: return "lock.shield.fill"
+        case .unclear: return "questionmark.circle"
+        }
+    }
+
+    var color: NSColor {
+        switch self {
+        case .candidate: return .systemGreen
+        case .review: return .systemOrange
+        case .keep: return .systemBlue
+        case .unclear: return .secondaryLabelColor
+        }
+    }
+}
+
 // MARK: - FossilItem
 
 class FossilItem: ObservableObject, Identifiable, Hashable {
@@ -100,6 +127,12 @@ class FossilItem: ObservableObject, Identifiable, Hashable {
     let lastUsed: Date?
     let creationDate: Date?
     let risk: FossilRisk
+    let evidence: [String]
+    let attributionReason: String?
+    let ownerCandidates: [String]
+    let dataKind: String
+    let latestActivity: Date?
+    let inspectionComplete: Bool
     
     @Published var action: FossilAction = .none
     @Published var isSelected: Bool = false
@@ -116,17 +149,55 @@ class FossilItem: ObservableObject, Identifiable, Hashable {
     
     var name: String { url.lastPathComponent }
     
+    var recommendation: CleanupRecommendation {
+        switch status {
+        case .installed, .referenced: return .keep
+        case .orphan: return risk == .safe ? .candidate : .review
+        case .unknown:
+            return [.launchAgents, .launchDaemons, .cronJobs].contains(category) ? .review : .unclear
+        }
+    }
+
+    var recommendationReason: String {
+        switch recommendation {
+        case .candidate: return "Old temporary data from a likely orphan"
+        case .keep: return status == .installed ? "An associated app is installed" : "An app, service or process references this item"
+        case .unclear: return inspectionComplete ? "No confirmed owner or use" : "Content inspection was incomplete"
+        case .review:
+            if [.launchAgents, .launchDaemons, .cronJobs].contains(category) { return "Background job needs checking" }
+            if !inspectionComplete { return "Content inspection was incomplete" }
+            if [.caches, .logs, .savedState].contains(category) && risk == .caution { return "Check recent activity or linked files" }
+            return "May contain settings or user data"
+        }
+    }
+
+    var removalConsequence: String {
+        switch category {
+        case .caches: return "An app may rebuild cache data and run more slowly at first."
+        case .logs: return "Removing logs discards diagnostic history."
+        case .savedState: return "The app may lose its saved windows or session."
+        case .launchAgents, .launchDaemons, .cronJobs: return "Removing this configuration can stop a background task from starting again."
+        case .preferences: return "The app may revert to its default settings."
+        case .applicationScripts: return "Scripts stored here may become unavailable to the app."
+        default: return "Removing this item may discard settings, profiles or files an app needs."
+        }
+    }
+
     var daysSinceLastUse: Int? {
-        guard let date = lastOpened ?? lastModified else { return nil }
+        guard let date = latestActivity else { return nil }
         return Calendar.current.dateComponents([.day], from: date, to: Date()).day
     }
     
+    static func formatSize(_ bytes: Int64) -> String {
+        bytes == 0 ? "KB" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
     var formattedSize: String {
-        ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
+        (inspectionComplete ? "" : "≥ ") + Self.formatSize(fileSize)
     }
     
     var formattedLastOpened: String {
-        guard let date = lastOpened else { return "Unknown" }
+        guard let date = latestActivity else { return "Unknown" }
         let formatter = RelativeDateTimeFormatter()
         formatter.locale = Locale(identifier: "en_US")
         return formatter.localizedString(for: date, relativeTo: Date())
@@ -144,7 +215,13 @@ class FossilItem: ObservableObject, Identifiable, Hashable {
          lastOpened: Date? = nil,
          lastUsed: Date? = nil,
          creationDate: Date? = nil,
-         risk: FossilRisk = .caution) {
+         risk: FossilRisk = .caution,
+         evidence: [String] = [],
+         attributionReason: String? = nil,
+         ownerCandidates: [String] = [],
+         dataKind: String = "Potential user data",
+         latestActivity: Date? = nil,
+         inspectionComplete: Bool = true) {
         self.url = url
         self.category = category
         self.status = status
@@ -156,6 +233,12 @@ class FossilItem: ObservableObject, Identifiable, Hashable {
         self.lastUsed = lastUsed
         self.creationDate = creationDate
         self.risk = risk
+        self.evidence = evidence
+        self.attributionReason = attributionReason
+        self.ownerCandidates = ownerCandidates
+        self.dataKind = dataKind
+        self.latestActivity = [latestActivity, lastOpened, lastModified].compactMap { $0 }.max()
+        self.inspectionComplete = inspectionComplete
     }
 }
 

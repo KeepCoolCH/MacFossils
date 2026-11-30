@@ -23,10 +23,10 @@ struct DetailView: View {
                             }
                             
                             HStack(spacing: 6) {
-                                RiskPill(risk: fossil.risk)
+                                RecommendationPill(recommendation: fossil.recommendation)
                                 
                                 if fossil.status == .orphan {
-                                    Label("Orphan – no app found", systemImage: "questionmark.circle.fill")
+                                    Label("Likely orphaned", systemImage: "questionmark.circle.fill")
                                         .font(.caption)
                                         .foregroundStyle(.red)
                                         .padding(.horizontal, 6)
@@ -56,6 +56,26 @@ struct DetailView: View {
                 
                 Divider()
                 
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(fossil.status.rawValue).font(.headline)
+                    Text(fossil.dataKind).font(.subheadline)
+                    Text(fossil.recommendationReason).font(.subheadline)
+                    if let reason = fossil.attributionReason {
+                        Label(reason, systemImage: "link").font(.caption)
+                    }
+                    Text(fossil.removalConsequence).font(.callout).foregroundStyle(.secondary)
+                    ForEach(Array(fossil.evidence.enumerated()), id: \.offset) { _, reason in
+                        Label(reason, systemImage: "info.circle").font(.caption)
+                    }
+                    if !fossil.ownerCandidates.isEmpty {
+                        Text("Possible owners, not verified").font(.caption.bold())
+                        ForEach(Array(fossil.ownerCandidates.enumerated()), id: \.offset) { _, candidate in
+                            Text(candidate).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .textSelection(.enabled)
+
                 LazyVGrid(columns: [
                     GridItem(.flexible()),
                     GridItem(.flexible())
@@ -70,7 +90,7 @@ struct DetailView: View {
                     
                     MetaCell(
                         icon: "tag.fill",
-                        label: "Bundle ID",
+                        label: fossil.category == .groupContainers ? "App Group ID" : "Bundle ID",
                         value: fossil.bundleIdentifier ?? "Not found",
                         color: fossil.bundleIdentifier != nil ? .blue : .red
                     )
@@ -78,16 +98,16 @@ struct DetailView: View {
                     if let appName = fossil.matchedAppName {
                         MetaCell(
                             icon: "app.fill",
-                            label: "Associated App",
+                            label: fossil.status == .referenced ? "Related App" : "Associated App",
                             value: appName,
-                            color: .green
+                            color: fossil.status == .installed || fossil.status == .referenced ? .green : .orange
                         )
                     }
                     
                     if let days = fossil.daysSinceLastUse {
                         MetaCell(
                             icon: "clock.fill",
-                            label: "Last used",
+                            label: "Latest observed activity",
                             value: fossil.formattedLastOpened,
                             color: days > 180 ? .orange : .secondary
                         )
@@ -133,9 +153,9 @@ struct DetailView: View {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Not used for a long time")
+                            Text("No recent observed activity")
                                 .font(.caption.bold())
-                            Text("This item hasn't been opened or used for \(days) days.")
+                            Text("Latest observed activity was \(days) days ago. Reads may not be recorded.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -194,19 +214,19 @@ struct DetailView: View {
 
 // MARK: - Supporting Views
 
-struct RiskPill: View {
-    let risk: FossilRisk
+struct RecommendationPill: View {
+    let recommendation: CleanupRecommendation
     
     var body: some View {
         HStack(spacing: 4) {
-            Image(systemName: risk.icon)
-            Text(risk.rawValue)
+            Image(systemName: recommendation.icon)
+            Text(recommendation.rawValue)
         }
         .font(.caption.bold())
-        .foregroundStyle(Color(risk.color))
+        .foregroundStyle(Color(recommendation.color))
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
-        .background(Color(risk.color).opacity(0.12))
+        .background(Color(recommendation.color).opacity(0.12))
         .cornerRadius(6)
     }
 }

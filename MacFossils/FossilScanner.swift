@@ -2,6 +2,32 @@ import Foundation
 import AppKit
 import Security
 
+private final class AppPathSearchPriority: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var activeSearches = 0
+
+    func begin() {
+        condition.lock()
+        activeSearches += 1
+        condition.unlock()
+    }
+
+    func end() {
+        condition.lock()
+        activeSearches -= 1
+        if activeSearches == 0 { condition.broadcast() }
+        condition.unlock()
+    }
+
+    func waitForSelectedApp() {
+        condition.lock()
+        defer { condition.unlock() }
+        while activeSearches > 0 && !Task.isCancelled {
+            _ = condition.wait(until: Date().addingTimeInterval(0.1))
+        }
+    }
+}
+
 @MainActor
 class FossilScanner: ObservableObject {
     
@@ -14,6 +40,8 @@ class FossilScanner: ObservableObject {
     @Published var hasStartedScan: Bool = false
     @Published var selectedCategory: FossilCategory? = nil
     @Published var searchText: String = ""
+    @Published var showOldUnassigned = false
+    @Published var cleanupFilter: CleanupRecommendation?
     @Published var filterOrphansOnly: Bool = false
     @Published var filterStaleOnly: Bool = false
     @Published var hideInstalledApps: Bool = false
@@ -21,13 +49,50 @@ class FossilScanner: ObservableObject {
     @Published var totalScannedItems: Int = 0
     @Published var hasScanned: Bool = false
     
-    private var installedApps: [String: InstalledAppScanner.InstalledApp] = [:]
-    private let identifierService = AppIdentifierService()
-    private var didPromptAutomationThisLaunch = false
-    private var didPromptFullDiskAccessThisLaunch = false
+    @Published var localIdentifierLinks = UserDefaults.standard.string(forKey: "localIdentifierLinks") ?? "" {
+        didSet { UserDefaults.standard.set(localIdentifierLinks, forKey: "localIdentifierLinks") }
+    }
+
+    @Published var scanWarnings: [String] = []
+    @Published private(set) var restrictedStartupPath: String?
+    @Published var additionalAppPaths: [String] = UserDefaults.standard.stringArray(forKey: "additionalAppPaths") ?? [] {
+        didSet {
+            UserDefaults.standard.set(additionalAppPaths, forKey: "additionalAppPaths")
+            invalidateAppInventory()
+        }
+    }
+    @Published private(set) var cancellationRequested = false
+    @Published private(set) var hasPausedScan = false
+    @Published private(set) var discoveredApps: [InstalledAppScanner.InstalledApp] = []
+    private static let readingAppsStatus = "1 of 3: Reading installed apps before scanning…"
+
+    var removableAppCount: Int { discoveredApps.filter(Self.canTrashApp).count }
+
+    var displayedScanStatus: String {
+        guard scanStatus == Self.readingAppsStatus else { return scanStatus }
+        return scanStatus + " " + removableAppCount.formatted() + " found"
+    }
+
+    private var appFilesInventory: InstalledAppScanner.Inventory?
+    private var appDiscoveryTask: Task<InstalledAppScanner.Inventory, Never>?
+    private let appPathSearchPriority = AppPathSearchPriority()
+    private var discoveryID = UUID()
+    private var isIndexingAppPaths = false
+    private var pausedSession: ScanSession?
+    private var isUninstallingApp = false
+    private var inventoryTask: Task<InstalledAppScanner.Inventory, Never>?
+    private var locationTask: Task<ScanReport, Never>?
     
     // MARK: - Filtered fossils
     
+    var oldUnassignedCount: Int { fossils.filter(isOldUnassigned).count }
+
+    private func isOldUnassigned(_ item: FossilItem) -> Bool {
+        guard item.status == .unknown || item.status == .orphan,
+              let days = item.daysSinceLastUse else { return false }
+        return days >= max(1, staleThresholdDays)
+    }
+
     var filteredFossils: [FossilItem] {
         var result = fossils
         
@@ -35,12 +100,16 @@ class FossilScanner: ObservableObject {
             result = result.filter { $0.category == cat }
         }
         
+        if showOldUnassigned { result = result.filter(isOldUnassigned) }
+        if let cleanupFilter {
+            result = result.filter { $0.recommendation == cleanupFilter }
+        }
         if filterOrphansOnly {
             result = result.filter { $0.status == .orphan }
         }
         
         if hideInstalledApps {
-            result = result.filter { $0.status == .orphan }
+            result = result.filter { $0.status != .installed }
         }
         
         if filterStaleOnly {
@@ -80,191 +149,540 @@ class FossilScanner: ObservableObject {
     
     // MARK: - Scan
     
+    struct ScanSession {
+        var locations: [ScanLocation]
+        var thresholdDays: Int
+        var history: FossilHistory
+        var inventory: InstalledAppScanner.Inventory?
+        var identifierLinks = LocalIdentifierLinks()
+        var locationIndex = 0
+        var completedPaths: Set<String> = []
+        var warnings: [String] = []
+    }
+
     func startScan() async {
-        guard !isScanning else { return }
-        triggerFullDiskAccessProbe()
-        if !hasFullDiskAccess() {
-            requestFullDiskAccessIfNeeded()
-            return
+        guard !isScanning, !isUninstallingApp else { return }
+        var history = FossilHistory()
+        var warnings: [String] = []
+        do {
+            history = try FossilHistory.load()
+        } catch {
+            warnings.append("Scan history could not be loaded; this scan starts without previous evidence.")
         }
-        isScanning = true
-        isScanInProgress = true
-        hasStartedScan = true
+        if hasScanned { invalidateAppInventory() }
         fossils = []
         totalScannedItems = 0
         scanProgress = 0
         hasScanned = false
-        
-        scanStatus = "Detecting installed apps..."
-        isScanningApps = true
-        
-        let appMap = await Task.detached(priority: .background) {
-            InstalledAppScanner().scanInstalledApps()
-        }.value
-        
-        self.installedApps = appMap
-        let installedAppsSnapshot = appMap
-        isScanningApps = false
-        
-        print("📊 \(appMap.count) app entries found (incl. helpers, keywords, etc.)")
-        
-        let uniqueApps = Set(appMap.values.map { $0.name })
-        print("🔍 Unique apps: \(uniqueApps.count)")
-        print("🔍 Sample apps:")
-        for (index, appName) in uniqueApps.prefix(20).enumerated() {
-            if let entry = appMap.values.first(where: { $0.name == appName }) {
-                print("   \(index + 1). \(appName) (\(entry.bundleID))")
+        await runScan(ScanSession(locations: buildScanLocations(), thresholdDays: staleThresholdDays, history: history, identifierLinks: LocalIdentifierLinks(localIdentifierLinks), warnings: warnings))
+    }
+
+    func loadAppFilesInventory() async -> InstalledAppScanner.Inventory {
+        while !Task.isCancelled {
+            _ = await loadAppInventoryAttempt()
+            if let appFilesInventory, appFilesInventory.appFileIndex != nil {
+                return appFilesInventory
             }
         }
-        
-        let searchNames = [""]
-        for searchName in searchNames {
-            let matches = appMap.filter { key, app in
-                key.lowercased().contains(searchName) || app.name.lowercased().contains(searchName)
+        return .init()
+    }
+
+    private func loadAppInventoryAttempt() async -> InstalledAppScanner.Inventory {
+        if let appFilesInventory { return appFilesInventory }
+        if let appDiscoveryTask { return await appDiscoveryTask.value }
+        let paths = additionalAppPaths
+        let locations = buildScanLocations()
+        let id = UUID()
+        discoveryID = id
+        discoveredApps = []
+        let priority = appPathSearchPriority
+        let work = Task.detached(priority: .utility) { [weak self] in
+            let scanner = InstalledAppScanner(checkpoint: { priority.waitForSelectedApp() }) { [weak self] app in
+                Task { @MainActor [weak self] in
+                    guard let self, self.discoveryID == id, self.appFilesInventory == nil,
+                          !self.discoveredApps.contains(app) else { return }
+                    self.discoveredApps.append(app)
+                }
             }
-            if matches.isEmpty {
-                print("⚠️ '\(searchName)' NOT found in installedApps!")
-            } else {
-                print("✅ '\(searchName)' found: \(matches.count) entries")
-                for (key, app) in matches.prefix(5) {
-                    print("   - Key: '\(key)' → App: '\(app.name)' (\(app.bundleID))")
+            var inventory = scanner.scanInstalledApps(additionalPaths: paths)
+            if !Task.isCancelled {
+                await self?.showIndexingStatus(id: id)
+                inventory.appFileIndex = Self.buildAppFileIndex(inventory: inventory, locations: locations, checkpoint: { priority.waitForSelectedApp() })
+            }
+            if !Task.isCancelled { await self?.finishAppDiscovery(inventory, id: id) }
+            return inventory
+        }
+        appDiscoveryTask = work
+        return await work.value
+    }
+
+    private func showIndexingStatus(id: UUID) {
+        guard discoveryID == id else { return }
+        isIndexingAppPaths = true
+        if isScanningApps && !cancellationRequested {
+            scanStatus = "1 of 3: Matching installed apps to data paths before scanning…"
+        }
+    }
+
+    private func finishAppDiscovery(_ inventory: InstalledAppScanner.Inventory, id: UUID) {
+        guard discoveryID == id else { return }
+        isIndexingAppPaths = false
+        appFilesInventory = inventory
+        discoveredApps = inventory.apps
+        appDiscoveryTask = nil
+    }
+
+    private func invalidateAppInventory() {
+        discoveryID = UUID()
+        isIndexingAppPaths = false
+        appDiscoveryTask?.cancel()
+        appDiscoveryTask = nil
+        appFilesInventory = nil
+    }
+
+    func beginSelectedAppPathSearch() {
+        appPathSearchPriority.begin()
+    }
+
+    func endSelectedAppPathSearch() {
+        appPathSearchPriority.end()
+    }
+
+    func appFiles(for app: InstalledAppScanner.InstalledApp, inventory: InstalledAppScanner.Inventory?, quick: Bool = false) async -> [AppFileMatch] {
+        if let index = inventory?.appFileIndex { return index.byApp[app] ?? [] }
+        let locations = buildScanLocations()
+        let work = Task.detached(priority: .userInitiated) {
+            var available = inventory ?? InstalledAppScanner.Inventory()
+            if inventory == nil {
+                available.add(app, identifier: app.bundleID)
+                if let bundle = Bundle(url: app.url) {
+                    for metadata in [bundle.infoDictionary, bundle.localizedInfoDictionary] {
+                        for key in ["CFBundleName", "CFBundleDisplayName"] {
+                            if let name = metadata?[key] as? String { available.addName(name, for: app) }
+                        }
+                    }
+                    if let metadata = bundle.infoDictionary {
+                        for path in InstalledAppScanner.applicationSupportReferences(in: metadata) {
+                            available.appSupportPaths[path, default: []].insert(app)
+                        }
+                    }
+                }
+            }
+            return Self.buildAppFileIndex(inventory: available, locations: locations, only: app, directPathsOnly: quick).byApp[app] ?? []
+        }
+        return await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
+    }
+
+    nonisolated static func findAppFiles(for app: InstalledAppScanner.InstalledApp, inventory: InstalledAppScanner.Inventory, locations: [ScanLocation]) -> [AppFileMatch] {
+        buildAppFileIndex(inventory: inventory, locations: locations, only: app).byApp[app] ?? []
+    }
+
+    nonisolated static func buildAppFileIndex(
+        inventory: InstalledAppScanner.Inventory, locations: [ScanLocation],
+        only selectedApp: InstalledAppScanner.InstalledApp? = nil, directPathsOnly: Bool = false,
+        checkpoint: () -> Void = {}
+    ) -> AppFileIndex {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey]
+        let roots = Set(locations.map { $0.path.url.standardizedFileURL.path })
+        var documented: [String: [AppDataRule]] = [:]
+        for rule in AppDataRule.defaults {
+            let path = fm.homeDirectoryForCurrentUser.appendingPathComponent(rule.path).standardizedFileURL.path
+            documented[path, default: []].append(rule)
+        }
+        var index = AppFileIndex()
+        var visited: Set<String> = []
+
+        func inspect(_ url: URL, category: FossilCategory) {
+            checkpoint()
+            guard !Task.isCancelled else { return }
+            let path = url.standardizedFileURL.path
+            guard visited.insert(path).inserted,
+                  (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == false else { return }
+            let identity = FossilAnalyzer.declaredIdentifier(at: url, category: category)
+                ?? FossilAnalyzer.identityName(for: url, category: category)
+            let rules = documented[path] ?? []
+            var apps = inventory.fileNameOwners(for: identity, category: category)
+            apps.formUnion(inventory.owners[identity.lowercased()] ?? [])
+            apps.formUnion(inventory.appSupportPaths[path] ?? [])
+            for rule in rules {
+                for id in rule.owners.keys {
+                    apps.formUnion((inventory.owners[id.lowercased()] ?? []).filter {
+                        $0.bundleID.caseInsensitiveCompare(id) == .orderedSame
+                    })
+                }
+            }
+
+            var entry = url.standardizedFileURL
+            while entry.path != "/" && !roots.contains(entry.deletingLastPathComponent().path) {
+                entry = entry.deletingLastPathComponent()
+            }
+            for app in apps where selectedApp == nil || selectedApp == app {
+                var match = inventory.appFileMatch(at: url, category: category, for: app, identity: identity)
+                if let rule = rules.first(where: { $0.owners.keys.contains {
+                    $0.caseInsensitiveCompare(app.bundleID) == .orderedSame
+                } }) {
+                    match = AppFileMatch(url: url, category: category,
+                        evidence: (match?.evidence ?? []) + ["Documented app data path"],
+                        verified: (match?.verified ?? false) || rule.owners.count == 1, hasPathEvidence: true)
+                }
+                if let match {
+                    index.byApp[app, default: []].append(match)
+                    if entry.path != "/" {
+                        index.byScanEntry[entry.path, default: []].append(.init(app: app, match: match))
+                    }
                 }
             }
         }
-        
-        let scanLocations = buildScanLocations()
-        let totalLocations = Double(scanLocations.count)
-        
-        for (index, location) in scanLocations.enumerated() {
-            scanStatus = "Scanning: \(location.path.url.lastPathComponent)"
-            let baseProgress = Double(index) / totalLocations
-            let locationWeight = 1.0 / totalLocations
-            scanProgress = baseProgress
-            
-            let service = self.identifierService
-            let baseTotalScanned = totalScannedItems
-            let progressHandler: @Sendable (Int, Int) -> Void = { [weak self] processed, total in
-                let fraction = total > 0 ? Double(processed) / Double(total) : 0
-                let progress = min(1.0, baseProgress + (fraction * locationWeight))
-                Task { @MainActor in
-                    self?.scanProgress = progress
-                    self?.totalScannedItems = baseTotalScanned + processed
+
+        for location in locations {
+            if Task.isCancelled { break }
+            if directPathsOnly, let selectedApp {
+                let identifiers = inventory.owners.compactMap { id, owners in owners.contains(selectedApp) ? id : nil }
+                let aliases = inventory.names.compactMap { name, owners in owners.contains(selectedApp) ? name : nil }
+                let names = Set(identifiers + aliases + [selectedApp.bundleID, selectedApp.name])
+                let suffixes: [String]
+                switch location.category {
+                case .preferences, .launchAgents, .launchDaemons: suffixes = ["", ".plist"]
+                case .savedState: suffixes = ["", ".savedState"]
+                case .logs: suffixes = ["", ".log"]
+                default: suffixes = [""]
+                }
+                for name in names where !name.isEmpty && name != "." && name != ".." && !name.contains("/") {
+                    for suffix in suffixes {
+                        let url = location.path.url.appendingPathComponent(name + suffix)
+                        if fm.fileExists(atPath: url.path) {
+                            let canonical = (try? url.resourceValues(forKeys: [.canonicalPathKey]))?.canonicalPath
+                            inspect(canonical.map { URL(fileURLWithPath: $0) } ?? url, category: location.category)
+                        }
+                    }
+                }
+                continue
+            }
+            guard let entries = try? fm.contentsOfDirectory(at: location.path.url, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]) else { continue }
+            for entry in entries {
+                if Task.isCancelled { break }
+                inspect(entry, category: location.category)
+                guard location.category == .applicationSupport,
+                      let values = try? entry.resourceValues(forKeys: keys),
+                      values.isDirectory == true, values.isSymbolicLink == false,
+                      let children = try? fm.contentsOfDirectory(at: entry, includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.skipsHiddenFiles]) else { continue }
+                for child in children {
+                    if Task.isCancelled { break }
+                    inspect(child, category: location.category)
                 }
             }
-            let batchHandler: @Sendable ([FossilItem]) -> Void = { [weak self] batch in
-                guard !batch.isEmpty else { return }
-                Task { @MainActor in
-                    self?.fossils.append(contentsOf: batch)
+        }
+        for path in Set(inventory.appSupportPaths.keys).union(documented.keys)
+            where !Task.isCancelled && fm.fileExists(atPath: path) {
+            let category = locations.first {
+                AppDataRule.contains($0.path.url.standardizedFileURL.path, path)
+            }?.category ?? .applicationSupport
+            inspect(URL(fileURLWithPath: path), category: category)
+        }
+        for (app, matches) in index.byApp {
+            index.byApp[app] = matches.sorted {
+                if $0.verified != $1.verified { return $0.verified }
+                return $0.id.localizedStandardCompare($1.id) == .orderedAscending
+            }
+        }
+        return index
+    }
+
+    struct AppTrashResult {
+        var appTrashed = false
+        var trashedPaths: Set<String> = []
+        var failures: [String] = []
+    }
+
+    nonisolated static func canTrashApp(_ app: InstalledAppScanner.InstalledApp) -> Bool {
+        let url = app.url.standardizedFileURL
+        let path = url.path
+        let parentComponents = url.deletingLastPathComponent().pathComponents
+        let isSampleScript = parentComponents.contains {
+            $0.caseInsensitiveCompare("Sample Scripts.localized") == .orderedSame
+                || $0.caseInsensitiveCompare("Sample Scripts") == .orderedSame
+        }
+        return url.pathExtension.lowercased() == "app"
+            && !isSampleScript
+            && !AppDataRule.contains("/System", path)
+            && !AppDataRule.contains("/Volumes", path)
+            && path != Bundle.main.bundleURL.standardizedFileURL.path
+            && !parentComponents.contains { URL(fileURLWithPath: $0).pathExtension.lowercased() == "app" }
+    }
+
+    func uninstallApp(_ app: InstalledAppScanner.InstalledApp, selectedPaths: Set<String>, inventory: InstalledAppScanner.Inventory?) async -> AppTrashResult {
+        guard !isUninstallingApp else { return AppTrashResult(failures: ["An uninstall is already in progress."]) }
+        guard selectedPaths.isEmpty || inventory?.appFileIndex != nil else {
+            return AppTrashResult(failures: ["Wait for app discovery to finish before removing associated data."])
+        }
+        let locations = buildScanLocations()
+        let inventory = inventory ?? .init()
+        let running = NSWorkspace.shared.runningApplications.contains { running in
+            running.bundleURL?.resolvingSymlinksInPath().path == app.url.resolvingSymlinksInPath().path
+        }
+        guard !running else { return AppTrashResult(failures: ["Quit \(app.name) before moving it to Trash."]) }
+        isUninstallingApp = true
+        defer { isUninstallingApp = false }
+        if isScanning {
+            cancelScan()
+            while isScanning {
+                do {
+                    try await Task.sleep(for: .milliseconds(50))
+                } catch {
+                    return AppTrashResult(failures: ["Uninstall was cancelled."])
                 }
             }
-            
-            let staleThreshold = self.staleThresholdDays
-            let newFossils = await Task.detached(priority: .utility) {
-                await FossilScanner.scanLocation(
-                    location, 
-                    installedApps: installedAppsSnapshot,
-                    identifierService: service,
-                    staleThresholdDays: staleThreshold,
-                    progressHandler: progressHandler,
-                    batchHandler: batchHandler
-                )
-            }.value
-            
-            fossils.append(contentsOf: newFossils)
+        }
+        let sharedID = inventory.apps.contains { other in
+            other.url.resolvingSymlinksInPath().path != app.url.resolvingSymlinksInPath().path
+                && other.bundleID.caseInsensitiveCompare(app.bundleID) == .orderedSame
+                && FileManager.default.fileExists(atPath: other.url.path)
+        }
+        let work = Task.detached(priority: .utility) {
+            var result = AppTrashResult()
+            let fm = FileManager.default
+            guard Self.canTrashApp(app),
+                  Bundle(url: app.url)?.bundleIdentifier?.caseInsensitiveCompare(app.bundleID) == .orderedSame else {
+                result.failures.append("The selected application could not be verified for removal.")
+                return result
+            }
+            if !selectedPaths.isEmpty && sharedID {
+                result.failures.append("Another installed copy uses this bundle ID. Shared data must stay in place.")
+                return result
+            }
+            let verified = selectedPaths.isEmpty ? [] : Self.findAppFiles(for: app, inventory: inventory, locations: locations)
+                .filter { $0.canSelectForTrash && selectedPaths.contains($0.id) }
+            guard Set(verified.map(\.id)) == selectedPaths else {
+                result.failures.append("One or more selected paths changed. Review the app files again.")
+                return result
+            }
+            let homeLibrary = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library").resolvingSymlinksInPath().path
+            guard verified.allSatisfy({ match in
+                let canonical = match.url.resolvingSymlinksInPath().path
+                let libraryPath = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library").standardizedFileURL.path
+                return canonical == homeLibrary + String(match.id.dropFirst(libraryPath.count))
+                    && AppDataRule.contains(homeLibrary, canonical) && canonical != homeLibrary
+            }) else {
+                result.failures.append("A selected path points outside the user Library.")
+                return result
+            }
+            do {
+                try Self.trashWithSystemAuthorization(app.url)
+                result.appTrashed = true
+            } catch {
+                result.failures.append("\(app.url.path): \(error.localizedDescription)")
+                return result
+            }
+            let paths = verified.sorted { $0.id.count < $1.id.count }
+            for match in paths {
+                if result.trashedPaths.contains(where: { AppDataRule.contains($0, match.id) }) { continue }
+                do {
+                    try Self.trashWithSystemAuthorization(match.url)
+                    result.trashedPaths.insert(match.id)
+                } catch {
+                    result.failures.append("\(match.id): \(error.localizedDescription)")
+                    if (error as NSError).domain == NSCocoaErrorDomain && (error as NSError).code == NSUserCancelledError { break }
+                }
+            }
+            return result
+        }
+        let result = await work.value
+        if result.appTrashed {
+            pausedSession?.inventory = nil
+            invalidateAppInventory()
+            discoveredApps.removeAll { $0 == app }
+            fossils.removeAll { item in result.trashedPaths.contains { AppDataRule.contains($0, item.url.standardizedFileURL.path) } }
+        }
+        return result
+    }
+
+    func resumeScan(saveHistory: Bool = true) async {
+        guard !isScanning, !isUninstallingApp, let session = pausedSession else { return }
+        await runScan(session, saveHistory: saveHistory)
+    }
+
+    func runScan(_ initialSession: ScanSession, saveHistory: Bool = true) async {
+        guard !isScanning, !isUninstallingApp else { return }
+        var session = initialSession
+        isScanning = true
+        cancellationRequested = false
+        hasPausedScan = false
+        pausedSession = nil
+        isScanInProgress = true
+        hasStartedScan = true
+        scanWarnings = session.warnings
+        defer {
+            isScanning = false
+            isScanningApps = false
+            isScanInProgress = false
+            hasStartedScan = false
+            inventoryTask = nil
+            locationTask = nil
+        }
+        if session.inventory?.appFileIndex == nil {
+            scanStatus = isIndexingAppPaths
+                ? "1 of 3: Matching installed apps to data paths before scanning…"
+                : Self.readingAppsStatus
+            isScanningApps = true
+            let launchRoots = session.locations.filter { [.launchAgents, .launchDaemons].contains($0.category) }.map { $0.path.url }
+            let roots = session.locations.map { $0.path.url }
+            let links = session.identifierLinks
+            let sessionWarnings = session.warnings
+            let inventoryWork = Task.detached(priority: .utility) {
+                var inventory = await self.loadAppFilesInventory()
+                guard !Task.isCancelled, inventory.appFileIndex != nil else { return inventory }
+                inventory.identifierLinks = links
+                if !Task.isCancelled {
+                    let warnings = sessionWarnings + inventory.warnings
+                    await MainActor.run {
+                        if !self.cancellationRequested {
+                            self.scanStatus = "2 of 3: Checking background services…"
+                            self.scanWarnings = warnings
+                        }
+                    }
+                    inventory.launchReferences = LaunchReference.scan(roots: launchRoots)
+                }
+                if !Task.isCancelled {
+                    await MainActor.run {
+                        if !self.cancellationRequested {
+                            self.scanStatus = "3 of 3: Checking files open in running processes…"
+                        }
+                    }
+                    inventory.indexOpenFiles(OpenFileUse.snapshot(), roots: roots)
+                }
+                return inventory
+            }
+            inventoryTask = inventoryWork
+            let inventory = await inventoryWork.value
+            inventoryTask = nil
+            if !cancellationRequested, inventory.appFileIndex != nil {
+                session.inventory = inventory
+                appFilesInventory = inventory
+                session.warnings += inventory.warnings
+                scanWarnings = session.warnings
+            }
+            isScanningApps = false
+        }
+        while session.locationIndex < session.locations.count, !cancellationRequested,
+              let inventory = session.inventory, inventory.appFileIndex != nil {
+            let index = session.locationIndex
+            let location = session.locations[index]
+            let locationCount = session.locations.count
+            scanStatus = "Inspecting: \(location.path.url.path)"
+            let previous = session.history
+            let threshold = session.thresholdDays
+            let completed = session.completedPaths
+            let existingPaths = Set(fossils.map { $0.url.standardizedFileURL.path })
+            let locationWork = Task.detached(priority: .utility) {
+                await FossilScanner.scanLocation(location, inventory: inventory, history: previous, thresholdDays: threshold, skipping: completed) { item, position, total in
+                    await MainActor.run {
+                        let path = item.url.standardizedFileURL.path
+                        if existingPaths.contains(path),
+                           let index = self.fossils.firstIndex(where: { $0.url.standardizedFileURL.path == path }) {
+                            self.fossils[index] = item
+                        } else {
+                            self.fossils.append(item)
+                        }
+                        self.totalScannedItems = self.fossils.count
+                        self.scanProgress = (Double(index) + Double(position) / Double(max(1, total))) / Double(max(1, locationCount))
+                    }
+                }
+            }
+            locationTask = locationWork
+            let report = await locationWork.value
+            locationTask = nil
+            session.warnings += report.warnings
+            scanWarnings = session.warnings
+            for (path, record) in report.records { session.history.records[path] = record }
+            session.completedPaths.formUnion(report.completedPaths)
+            if report.finished {
+                session.locationIndex += 1
+                scanProgress = Double(session.locationIndex) / Double(max(1, session.locations.count))
+            }
             await Task.yield()
         }
-        
-        fossils.sort {
-            if $0.status == .orphan && $1.status != .orphan { return true }
-            if $0.status != .orphan && $1.status == .orphan { return false }
-            return $0.fileSize > $1.fileSize
-        }
-        
-        scanProgress = 1.0
-        scanStatus = "\(fossils.count) leftovers found"
-        isScanning = false
-        isScanningApps = false
-        isScanInProgress = false
-        hasStartedScan = false
-        hasScanned = true
-    }
-    
-    func requestAutomationAccessIfNeeded() {
-        guard !didPromptAutomationThisLaunch else { return }
-        didPromptAutomationThisLaunch = true
-        
-        let script = """
-        tell application "System Events" to get name of first process
-        """
-        
-        var error: NSDictionary?
-        if let scriptObject = NSAppleScript(source: script) {
-            _ = scriptObject.executeAndReturnError(&error)
-            if let error = error,
-               let number = error[NSAppleScript.errorNumber] as? Int,
-               number == -1743 {
-                let alert = NSAlert()
-                alert.messageText = "Automation access required"
-                alert.informativeText = "MacFossils needs Automation permission to move protected items to Trash. Open System Settings to allow access?"
-                alert.alertStyle = .warning
-                alert.addButton(withTitle: "Open Settings")
-                alert.addButton(withTitle: "Not Now")
-                
-                let response = alert.runModal()
-                if response == .alertFirstButtonReturn {
-                    openAutomationSettings()
-                }
+        if cancellationRequested {
+            pausedSession = session
+            hasPausedScan = true
+            scanWarnings.append("Scan paused. Inspected results are retained. Resume continues this session; absence evidence is saved only after completion.")
+        } else if saveHistory {
+            do {
+                try session.history.save()
+            } catch {
+                scanWarnings.append("Scan history could not be saved: \(error.localizedDescription)")
             }
         }
+        fossils.sort {
+            if ($0.status == .orphan) != ($1.status == .orphan) { return $0.status == .orphan }
+            return $0.fileSize > $1.fileSize
+        }
+        scanStatus = cancellationRequested ? "Paused: \(fossils.count) items retained" : "\(fossils.count) items inspected, \(orphanCount) likely orphaned"
+        if !cancellationRequested { scanProgress = 1 }
+        hasScanned = true
     }
-    
-    func requestFullDiskAccessIfNeeded() {
-        guard !didPromptFullDiskAccessThisLaunch else { return }
-        didPromptFullDiskAccessThisLaunch = true
-        
-        guard !hasFullDiskAccess() else { return }
-        
-        let alert = NSAlert()
-        alert.messageText = "Full Disk Access required"
-        alert.informativeText = "MacFossils needs Full Disk Access to scan all leftover files. Open System Settings to allow access?"
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Open Settings")
-        alert.addButton(withTitle: "Not Now")
-        
-        let response = alert.runModal()
-        if response == .alertFirstButtonReturn {
-            openFullDiskAccessSettings()
+
+    func cancelScan() {
+        guard isScanning, !cancellationRequested else { return }
+        cancellationRequested = true
+        scanStatus = "Stopping and keeping inspected items..."
+        inventoryTask?.cancel()
+        if isScanningApps, appDiscoveryTask != nil { invalidateAppInventory() }
+        locationTask?.cancel()
+    }
+
+    func refreshStartupAccess() async {
+        let work = Task.detached(priority: .utility) { Self.findRestrictedScanPath() }
+        restrictedStartupPath = await work.value
+    }
+
+    nonisolated private static func findRestrictedScanPath() -> String? {
+        let fm = FileManager.default
+        let library = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library")
+        for directory in ["Containers", "Group Containers"] {
+            let root = library.appendingPathComponent(directory)
+            do {
+                let entries = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles])
+                let candidates = entries.filter { !InstalledAppScanner.isAppleOwnedFolder(name: $0.lastPathComponent) }
+                for entry in candidates.sorted(by: { $0.path < $1.path }).prefix(12) {
+                    guard let type = try? entry.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                          type.isDirectory == true, type.isSymbolicLink == false else { continue }
+                    let metadata = entry.appendingPathComponent(".com.apple.containermanagerd.metadata.plist")
+                    do {
+                        let handle = try FileHandle(forReadingFrom: metadata)
+                        try handle.close()
+                    } catch {
+                        if isPermissionError(error as NSError) { return entry.path }
+                    }
+                }
+            } catch {
+                if isPermissionError(error as NSError) { return root.path }
+            }
+        }
+        return nil
+    }
+
+    func openFullDiskAccessSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            NSWorkspace.shared.open(url)
         }
     }
-    
-    private func hasFullDiskAccess() -> Bool {
-        let tccPath = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library")
-            .appendingPathComponent("Application Support")
-            .appendingPathComponent("com.apple.TCC")
-            .appendingPathComponent("TCC.db")
-        return FileManager.default.isReadableFile(atPath: tccPath.path)
-    }
-    
-    private func triggerFullDiskAccessProbe() {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let protectedDirectories = [
-            home.appendingPathComponent("Library/Mail"),
-            home.appendingPathComponent("Library/Safari")
-        ]
-        for directory in protectedDirectories {
-            _ = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-        }
-        let tccDatabase = home
-            .appendingPathComponent("Library")
-            .appendingPathComponent("Application Support")
-            .appendingPathComponent("com.apple.TCC")
-            .appendingPathComponent("TCC.db")
-        if let handle = FileHandle(forReadingAtPath: tccDatabase.path) {
-            try? handle.close()
+
+    func addAppLocation() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Add App Location"
+        if panel.runModal() == .OK {
+            additionalAppPaths = Array(Set(additionalAppPaths + panel.urls.map { $0.standardizedFileURL.path })).sorted()
         }
     }
-    
+
     // MARK: - Scan Locations
     
     struct ScanLocation {
@@ -313,6 +731,11 @@ class FossilScanner: ObservableObject {
                 recursive: false
             ),
             ScanLocation(
+                path: .init(url: library.appendingPathComponent("Preferences/ByHost")),
+                category: .preferences,
+                recursive: false
+            ),
+            ScanLocation(
                 path: .init(url: library.appendingPathComponent("Caches")),
                 category: .caches,
                 recursive: false
@@ -320,6 +743,11 @@ class FossilScanner: ObservableObject {
             ScanLocation(
                 path: .init(url: library.appendingPathComponent("Containers")),
                 category: .containers,
+                recursive: false
+            ),
+            ScanLocation(
+                path: .init(url: library.appendingPathComponent("Group Containers")),
+                category: .groupContainers,
                 recursive: false
             ),
             ScanLocation(
@@ -337,776 +765,155 @@ class FossilScanner: ObservableObject {
     
     // MARK: - Scan a location
     
+    struct ScanReport {
+        var completedPaths: Set<String> = []
+        var finished = true
+        var records: [String: FossilHistoryRecord] = [:]
+        var warnings: [String] = []
+    }
+
     nonisolated private static func scanLocation(
         _ location: ScanLocation,
-        installedApps: [String: InstalledAppScanner.InstalledApp],
-        identifierService: AppIdentifierService,
-        staleThresholdDays: Int,
-        progressHandler: @Sendable (Int, Int) -> Void,
-        batchHandler: @Sendable ([FossilItem]) -> Void
-    ) async -> [FossilItem] {
-        var items: [FossilItem] = []
+        inventory: InstalledAppScanner.Inventory,
+        history: FossilHistory,
+        thresholdDays: Int,
+        skipping: Set<String>,
+        progress: @Sendable (FossilItem, Int, Int) async -> Void
+    ) async -> ScanReport {
+        var report = ScanReport()
         let fm = FileManager.default
-        
-        guard fm.fileExists(atPath: location.path.url.path) else { return [] }
-        
+        let root = location.path.url
         let contents: [URL]
         do {
-            contents = try fm.contentsOfDirectory(
-                at: location.path.url,
-                includingPropertiesForKeys: [
-                    .fileSizeKey,
-                    .totalFileSizeKey,
-                    .contentModificationDateKey,
-                    .contentAccessDateKey,
-                    .creationDateKey,
-                    .isDirectoryKey
-                ],
-                options: [.skipsHiddenFiles]
-            )
+            contents = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
         } catch {
-            return []
+            let failure = error as NSError
+            if failure.domain == NSCocoaErrorDomain,
+               [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(failure.code) {
+                return report
+            }
+            report.warnings.append("Could not scan \(root.path): \(error.localizedDescription)")
+            return report
         }
-        
-        var processedCount = 0
-        let totalCount = contents.count
-        for itemURL in contents {
-            let name = itemURL.lastPathComponent
-            
-            if InstalledAppScanner.isAppleOwnedFolder(name: name) { continue }
-            
-            let resourceValues = try? itemURL.resourceValues(forKeys: [
-                .totalFileSizeKey, .fileSizeKey,
-                .contentModificationDateKey, .contentAccessDateKey, .creationDateKey
-            ])
-            
-            let fileSize = Int64(resourceValues?.totalFileSize ?? resourceValues?.fileSize ?? 0)
-            let lastModified = resourceValues?.contentModificationDate
-            let lastAccessed = resourceValues?.contentAccessDate
-            let creationDate = resourceValues?.creationDate
-            
-            let lastOpened = getMDLastOpened(url: itemURL)
-            
-            var (bundleID, matchedApp, status) = await resolveBundleIdentifier(
-                itemName: name,
-                itemURL: itemURL,
-                category: location.category,
-                installedApps: installedApps,
-                identifierService: identifierService
-            )
-            
-            if status == .orphan {
-                let referenceDate = lastOpened ?? lastAccessed ?? lastModified
-                if let referenceDate {
-                    let daysSince = Calendar.current.dateComponents([.day], from: referenceDate, to: Date()).day ?? 0
-                    if daysSince <= staleThresholdDays {
-                        status = .stale
-                        matchedApp = "Unknown"
-                    }
-                }
-            }
-            
-            let risk = calculateRisk(
-                status: status,
-                lastOpened: lastOpened,
-                lastModified: lastModified,
-                category: location.category,
-                staleThresholdDays: staleThresholdDays
-            )
-            
-            let fossil = FossilItem(
-                url: itemURL,
-                category: location.category,
-                status: status,
-                bundleIdentifier: bundleID,
-                matchedAppName: matchedApp,
-                fileSize: fileSize,
-                lastModified: lastModified,
-                lastOpened: lastOpened,
-                lastUsed: lastAccessed,
-                creationDate: creationDate,
-                risk: risk
-            )
-            
-            items.append(fossil)
-            
-            processedCount += 1
-            if processedCount % 25 == 0 || processedCount == totalCount {
-                progressHandler(processedCount, totalCount)
-            }
-            if items.count >= 50 {
-                batchHandler(items)
-                items.removeAll(keepingCapacity: true)
-            }
-            if processedCount % 50 == 0 {
-                await Task.yield()
-            }
-        }
-        
-        return items
-    }
-    
-    // MARK: - Bundle-ID Resolution
-    
-    nonisolated private static func resolveBundleIdentifier(
-        itemName: String,
-        itemURL: URL,
-        category: FossilCategory,
-        installedApps: [String: InstalledAppScanner.InstalledApp],
-        identifierService: AppIdentifierService
-    ) async -> (bundleID: String?, matchedApp: String?, status: FossilStatus) {
-        let nameLower = itemName.lowercased()
-        let nameWithoutExt = itemURL.deletingPathExtension().lastPathComponent.lowercased()
-        
-        // MARK: - Phase 1
-        
-        if itemURL.pathExtension == "plist",
-           let plist = NSDictionary(contentsOf: itemURL),
-           let label = plist["Label"] as? String {
-            
-            let labelLower = label.lowercased()
-            
-            if InstalledAppScanner.isAppleOwned(bundleID: label) {
-                return (label, nil, .stale)
-            }
-            
-            if let match = installedApps[labelLower] {
-                return (match.bundleID, match.name, .stale)
-            }
-            
-            for (_, app) in installedApps {
-                if app.bundleID.lowercased() == labelLower {
-                    return (app.bundleID, app.name, .stale)
-                }
-            }
-        }
-        
-        let exactLookups = [
-            ("name:\(nameWithoutExt)", true),
-            ("helper:\(nameWithoutExt)", true),
-            ("receipt:\(nameWithoutExt)", true),
-            ("appsupport:\(nameWithoutExt)", true),
-            (nameLower, false)
-        ]
-        
-        for (key, requireAppName) in exactLookups {
-            if let match = installedApps[key] {
-                let appName = requireAppName ? match.name : "Unknown"
-                return (match.bundleID, appName, .stale)
-            }
-        }
-        
-        for (_, app) in installedApps {
-            if app.bundleID.lowercased() == nameLower || 
-               app.bundleID.lowercased() == nameWithoutExt {
-                return (app.bundleID, app.name, .stale)
-            }
-        }
-        
-        // MARK: - Phase 2
-        
-        let (enhancedAppName, enhancedBundleID, confidence) = await identifierService.identifyApp(
-            itemName: itemName,
-            bundleIDHint: nil
-        )
-        
-        if let enhancedAppName = enhancedAppName, confidence != .low {
-            let emoji = confidence == .high ? "✅" : "⚠️"
-            print("\(emoji) Enhanced identification: \(itemName) → \(enhancedAppName) (confidence: \(confidence))")
-            
-            func isInstalledAppMatch(bundleID: String?, appName: String?) -> Bool {
-                if let bundleID = bundleID {
-                    let bundleLower = bundleID.lowercased()
-                    if installedApps[bundleLower] != nil { return true }
-                    for (_, app) in installedApps {
-                        if app.bundleID.lowercased() == bundleLower { return true }
-                    }
-                }
-                if let appName = appName {
-                    let nameLower = appName.lowercased()
-                    if installedApps["name:\(nameLower)"] != nil { return true }
-                    for (_, app) in installedApps {
-                        if app.name.lowercased() == nameLower { return true }
-                    }
-                }
-                return false
-            }
-            
-            if isInstalledAppMatch(bundleID: enhancedBundleID, appName: enhancedAppName) {
-                print("   ✅ App is installed → .stale")
-                return (enhancedBundleID, enhancedAppName, .stale)
+        let analyzer = FossilAnalyzer(inventory: inventory, scanRoot: root, packageIDs: PackagePathEvidence.packageIDs)
+        for (position, url) in contents.sorted(by: { $0.path < $1.path }).enumerated() {
+            if Task.isCancelled { report.finished = false; break }
+            let path = url.standardizedFileURL.path
+            if skipping.contains(path) { continue }
+            if location.category == .preferences && url.lastPathComponent == "ByHost" { continue }
+            if url.lastPathComponent == ".DS_Store" || InstalledAppScanner.isAppleOwnedFolder(name: url.lastPathComponent) { continue }
+            let inspection = FossilInspection.read(url)
+            let result = analyzer.assess(url: url, category: location.category, inspection: inspection, previous: history.records[url.standardizedFileURL.path], thresholdDays: thresholdDays)
+            if !Task.isCancelled {
+                if let record = result.history { report.records[path] = record }
+                report.completedPaths.insert(path)
             } else {
-                print("   ⚠️ App is NOT installed → .orphan")
-                return (enhancedBundleID, enhancedAppName, .orphan)
+                report.finished = false
             }
+            let item = FossilItem(
+                url: url,
+                category: location.category,
+                status: result.status,
+                bundleIdentifier: result.bundleID,
+                matchedAppName: result.owners.isEmpty ? nil : Array(Set(result.owners.map { $0.name })).sorted().joined(separator: ", "),
+                fileSize: inspection.size,
+                lastModified: inspection.latestModification,
+                lastOpened: inspection.lastOpened,
+                creationDate: inspection.creationDate,
+                risk: result.risk,
+                evidence: result.evidence,
+                attributionReason: result.attributionReason,
+                ownerCandidates: result.candidates,
+                dataKind: result.dataKind,
+                latestActivity: inspection.latestActivity,
+                inspectionComplete: inspection.complete
+            )
+            await progress(item, position + 1, contents.count)
         }
-        
-        // MARK: - Phase 3
-        
-        var foundMatch: (bundleID: String, appName: String?)? = nil
-        var plistLabelLower: String? = nil
-        
-        func considerMatch(bundleID: String, appName: String?) {
-            if foundMatch == nil {
-                foundMatch = (bundleID, appName)
-            }
-        }
-        
-        func bundleIDMatchesItemName(_ bundleID: String) -> Bool {
-            let skip = ["com", "org", "net", "app", "apps", "application"]
-            let bundleComponents = bundleID.lowercased()
-                .components(separatedBy: ".")
-                .filter { $0.count >= 2 && !skip.contains($0) }
-            if bundleComponents.isEmpty { return false }
-            
-            let nameTarget = nameWithoutExt.lowercased()
-            for component in bundleComponents {
-                if nameTarget.contains(component) { return true }
-                if let labelLower = plistLabelLower, labelLower.contains(component) { return true }
-            }
-            return false
-        }
-        
-        func normalizedToken(_ value: String) -> String {
-            let filtered = value.filter { !$0.isNumber }
-            return filtered
-        }
-        
-        func hasCommonSubstring(a: String, b: String, minLength: Int) -> Bool {
-            guard minLength > 0 else { return true }
-            guard a.count >= minLength, b.count >= minLength else { return false }
-            let aChars = Array(a)
-            let bChars = Array(b)
-            if aChars.count <= bChars.count {
-                for i in 0...(aChars.count - minLength) {
-                    for len in minLength...(aChars.count - i) {
-                        let sub = String(aChars[i..<(i + len)])
-                        if b.contains(sub) { return true }
-                    }
-                }
-            } else {
-                for i in 0...(bChars.count - minLength) {
-                    for len in minLength...(bChars.count - i) {
-                        let sub = String(bChars[i..<(i + len)])
-                        if a.contains(sub) { return true }
-                    }
-                }
-            }
-            return false
-        }
-        
-        func levenshteinDistance(_ a: String, _ b: String, maxDistance: Int) -> Int {
-            if a == b { return 0 }
-            let aChars = Array(a)
-            let bChars = Array(b)
-            let aCount = aChars.count
-            let bCount = bChars.count
-            if abs(aCount - bCount) > maxDistance { return maxDistance + 1 }
-            
-            var prev = Array(0...bCount)
-            var current = Array(repeating: 0, count: bCount + 1)
-            
-            for i in 1...aCount {
-                current[0] = i
-                var rowMin = current[0]
-                for j in 1...bCount {
-                    let cost = aChars[i - 1] == bChars[j - 1] ? 0 : 1
-                    current[j] = min(
-                        prev[j] + 1,
-                        current[j - 1] + 1,
-                        prev[j - 1] + cost
-                    )
-                    rowMin = min(rowMin, current[j])
-                }
-                if rowMin > maxDistance { return maxDistance + 1 }
-                prev = current
-            }
-            
-            return prev[bCount]
-        }
-        
-        func isFuzzyMatch(_ a: String, _ b: String, minCommonLength: Int) -> Bool {
-            let aNorm = normalizedToken(a)
-            let bNorm = normalizedToken(b)
-            guard aNorm.count >= minCommonLength, bNorm.count >= minCommonLength else { return false }
-            if aNorm.contains(bNorm) || bNorm.contains(aNorm) { return true }
-            if hasCommonSubstring(a: aNorm, b: bNorm, minLength: minCommonLength) { return true }
-            return levenshteinDistance(aNorm, bNorm, maxDistance: 2) <= 2
-        }
-        
-        func isFuzzyMatchConfirmed(_ a: String, _ b: String) -> Bool {
-            let aNorm = normalizedToken(a)
-            let bNorm = normalizedToken(b)
-            let fuzzy4 = isFuzzyMatch(aNorm, bNorm, minCommonLength: 4)
-            guard fuzzy4 else { return false }
-            
-            if aNorm.contains(bNorm), bNorm.count >= 6 { return true }
-            if bNorm.contains(aNorm), aNorm.count >= 6 { return true }
-            if hasCommonSubstring(a: aNorm, b: bNorm, minLength: 6) { return true }
-            
-            return false
-        }
-        
-        let keywords = extractKeywords(from: nameWithoutExt)
-        
-        for keyword in keywords {
-            if let match = installedApps["keyword:\(keyword)"] {
-                considerMatch(bundleID: match.bundleID, appName: match.name)
-            }
-            if let match = installedApps["receipt-component:\(keyword)"] {
-                considerMatch(bundleID: match.bundleID, appName: match.name)
-            }
-            if let match = installedApps["framework:\(keyword)"] {
-                considerMatch(bundleID: match.bundleID, appName: match.name)
-            }
-            if let match = installedApps["tool:\(keyword)"] {
-                considerMatch(bundleID: match.bundleID, appName: match.name)
-            }
-            if let match = installedApps["brew:\(keyword)"] {
-                considerMatch(bundleID: match.bundleID, appName: match.name)
-            }
-        }
-        
-        let nameComponents = nameWithoutExt.components(separatedBy: CharacterSet(charactersIn: ".-_ "))
-            .filter { $0.count > 3 }
-        
-        for component in nameComponents {
-            for (key, app) in installedApps {
-                if key.contains(component) {
-                    considerMatch(bundleID: app.bundleID, appName: app.name)
-                    break
-                }
-            }
-        }
-        
-        let fileComponents = nameWithoutExt.components(separatedBy: CharacterSet(charactersIn: ".-_ "))
-            .filter { $0.count > 2 }
-        for (key, app) in installedApps {
-            if key.hasPrefix("name:") || key.hasPrefix("helper:") ||
-               key.hasPrefix("keyword:") || key.hasPrefix("receipt:") ||
-               key.hasPrefix("appsupport:") || key.hasPrefix("receipt-component:") ||
-               key.hasPrefix("framework:") || key.hasPrefix("tool:") ||
-               key.hasPrefix("brew:") || key.hasPrefix("port:") {
-                continue
-            }
-            
-            let bundleComponents = app.bundleID.components(separatedBy: ".")
-            let appNameWords = app.name.lowercased().components(separatedBy: CharacterSet(charactersIn: " -_"))
-                .filter { $0.count > 3 }
-            let allComponents = bundleComponents + appNameWords
-            
-            for component in allComponents where component.count > 3 {
-                let componentLower = component.lowercased()
-                let generic = ["app", "application", "desktop", "client", "suite", "studio", "pro", "plus"]
-                if generic.contains(componentLower) { continue }
-                
-                if nameWithoutExt.contains(componentLower) {
-                    considerMatch(bundleID: app.bundleID, appName: app.name)
-                    break
-                }
-                
-                for fileComponent in fileComponents {
-                    if isFuzzyMatchConfirmed(componentLower, fileComponent) {
-                        considerMatch(bundleID: app.bundleID, appName: app.name)
-                        break
-                    }
-                }
-            }
-        }
-        
-        for (key, app) in installedApps {
-            guard key.hasPrefix("name:") else { continue }
-            
-            let appName = String(key.dropFirst(5))
-            guard appName.count > 4 else { continue }
-            
-            let fileWords = nameWithoutExt.components(separatedBy: CharacterSet(charactersIn: ".-_ "))
-                .filter { $0.count >= 4 }
-            
-            let appWords = appName.components(separatedBy: CharacterSet(charactersIn: " -_"))
-                .filter { $0.count >= 4 }
-            
-            guard !fileWords.isEmpty && !appWords.isEmpty else { continue }
-            
-            for appWord in appWords {
-                let appWordLower = appWord.lowercased()
-                
-                let skipWords = ["application", "software", "desktop", "client", "helper", "launcher", "manager"]
-                if skipWords.contains(appWordLower) { continue }
-                
-                for fileWord in fileWords {
-                    if fileWord == appWordLower {
-                        considerMatch(bundleID: app.bundleID, appName: app.name)
-                    }
-                    
-                    if appWordLower.count >= 5 && fileWord.contains(appWordLower) {
-                        considerMatch(bundleID: app.bundleID, appName: app.name)
-                    }
-                    if fileWord.count >= 5 && appWordLower.contains(fileWord) {
-                        considerMatch(bundleID: app.bundleID, appName: app.name)
-                    }
-                    
-                    if appWordLower.count >= 5 && fileWord.hasPrefix(appWordLower) {
-                        considerMatch(bundleID: app.bundleID, appName: app.name)
-                    }
-                    if fileWord.count >= 5 && appWordLower.hasPrefix(fileWord) {
-                        considerMatch(bundleID: app.bundleID, appName: app.name)
-                    }
-                }
-            }
-        }
-        
-        for (key, app) in installedApps {
-            guard key.hasPrefix("name:") else { continue }
-            
-            let appName = String(key.dropFirst(5))
-            guard appName.count > 3 else { continue }
-            
-            if nameWithoutExt.contains(appName) {
-                considerMatch(bundleID: app.bundleID, appName: app.name)
-            }
-            
-            if appName.contains(nameWithoutExt) && nameWithoutExt.count > 5 {
-                considerMatch(bundleID: app.bundleID, appName: app.name)
-            }
-            
-            let appNameWords = appName.components(separatedBy: CharacterSet(charactersIn: " -_"))
-                .filter { $0.count > 3 }
-            
-            for word in appNameWords {
-                if nameWithoutExt.contains(word) {
-                    considerMatch(bundleID: app.bundleID, appName: app.name)
-                    break
-                }
-            }
-        }
-        
-        for (key, app) in installedApps {
-            guard key.hasPrefix("name:") else { continue }
-            
-            let appName = String(key.dropFirst(5))
-            let appNameLower = appName.lowercased()
-            
-            guard appNameLower.count >= 4 else { continue }
-            
-            let nameWithoutExtNoDigits = normalizedToken(nameWithoutExt)
-            let nameLowerNoDigits = normalizedToken(nameLower)
-            let appNameLowerNoDigits = normalizedToken(appNameLower)
-            
-            if nameWithoutExt.contains(appNameLower) {
-                considerMatch(bundleID: app.bundleID, appName: app.name)
-            }
-            
-            if nameLower.contains(appNameLower) {
-                considerMatch(bundleID: app.bundleID, appName: app.name)
-            }
-            
-            if nameWithoutExtNoDigits.contains(appNameLowerNoDigits) || nameLowerNoDigits.contains(appNameLowerNoDigits) {
-                considerMatch(bundleID: app.bundleID, appName: app.name)
-            }
-            
-            if hasCommonSubstring(a: nameWithoutExtNoDigits, b: appNameLowerNoDigits, minLength: 4) {
-                considerMatch(bundleID: app.bundleID, appName: app.name)
-            }
-            
-            if nameWithoutExt.count >= 4 && appNameLower.contains(nameWithoutExt) {
-                considerMatch(bundleID: app.bundleID, appName: app.name)
-            }
-            
-            let appParts = appNameLower.components(separatedBy: CharacterSet(charactersIn: " -_."))
-                .filter { $0.count >= 4 }
-            
-            let fileParts = nameWithoutExt.components(separatedBy: CharacterSet(charactersIn: ".-_ "))
-                .filter { $0.count >= 4 }
-            
-            let filePartsWithExt = nameLower.components(separatedBy: CharacterSet(charactersIn: ".-_ "))
-                .filter { $0.count >= 4 }
-            
-            let allFileParts = Set(fileParts + filePartsWithExt)
-            
-            for appPart in appParts {
-                if allFileParts.contains(appPart) {
-                    considerMatch(bundleID: app.bundleID, appName: app.name)
-                }
-                
-                if nameWithoutExt.contains(appPart) || nameLower.contains(appPart) {
-                    considerMatch(bundleID: app.bundleID, appName: app.name)
-                }
-                
-                for filePart in allFileParts {
-                    let appPartNoDigits = normalizedToken(appPart)
-                    let filePartNoDigits = normalizedToken(filePart)
-                    
-                    if appPart.contains(filePart) && filePart.count >= 4 {
-                        considerMatch(bundleID: app.bundleID, appName: app.name)
-                    }
+        if Task.isCancelled { report.finished = false }
+        return report
+    }
 
-                    if filePart.contains(appPart) && appPart.count >= 4 {
-                        considerMatch(bundleID: app.bundleID, appName: app.name)
-                    }
-
-                    if appNameLower.contains(filePart) && filePart.count >= 4 {
-                        considerMatch(bundleID: app.bundleID, appName: app.name)
-                    }
-                    
-
-                    if appPartNoDigits.count >= 4 && filePartNoDigits.count >= 4 {
-                        if appPartNoDigits.contains(filePartNoDigits) || filePartNoDigits.contains(appPartNoDigits) {
-                            considerMatch(bundleID: app.bundleID, appName: app.name)
-                        }
-                        
-                        if hasCommonSubstring(a: appPartNoDigits, b: filePartNoDigits, minLength: 4) {
-                            considerMatch(bundleID: app.bundleID, appName: app.name)
-                        }
-                        
-                        let commonPrefixLength = zip(appPartNoDigits, filePartNoDigits)
-                            .prefix { $0 == $1 }
-                            .count
-                        if commonPrefixLength >= 4 {
-                            considerMatch(bundleID: app.bundleID, appName: app.name)
-                        }
-                    }
-                }
-            }
-        }
-        
-        for (key, app) in installedApps {
-            if key.hasPrefix("name:") || key.hasPrefix("helper:") ||
-               key.hasPrefix("keyword:") || key.hasPrefix("receipt:") ||
-               key.hasPrefix("appsupport:") || key.hasPrefix("receipt-component:") {
-                continue
-            }
-            
-            if nameLower.hasPrefix(key) || key.hasPrefix(nameLower) {
-                considerMatch(bundleID: app.bundleID, appName: app.name)
-            }
-        }
-        
-        if itemURL.pathExtension == "plist",
-           let plist = NSDictionary(contentsOf: itemURL),
-           let label = plist["Label"] as? String {
-            
-            let labelLower = label.lowercased()
-            plistLabelLower = labelLower
-            
-            for (key, app) in installedApps {
-                if key.hasPrefix("name:") || key.hasPrefix("helper:") ||
-                   key.hasPrefix("keyword:") || key.hasPrefix("receipt:") ||
-                   key.hasPrefix("appsupport:") || key.hasPrefix("receipt-component:") ||
-                   key.hasPrefix("framework:") || key.hasPrefix("tool:") ||
-                   key.hasPrefix("brew:") || key.hasPrefix("port:") {
-                    continue
-                }
-                
-                if labelLower.hasPrefix(key) || key.hasPrefix(labelLower) {
-                    considerMatch(bundleID: app.bundleID, appName: app.name)
-                }
-                
-                if labelLower.contains(key) || key.contains(labelLower.components(separatedBy: ".").last ?? "") {
-                    considerMatch(bundleID: app.bundleID, appName: app.name)
-                }
-            }
-            
-            let labelComponents = label.components(separatedBy: ".")
-            for component in labelComponents where component.count > 3 {
-                let componentLower = component.lowercased()
-                
-                if let match = installedApps["keyword:\(componentLower)"] {
-                    considerMatch(bundleID: match.bundleID, appName: match.name)
-                }
-            }
-        }
-        
-        if let match = foundMatch {
-            func isInstalledAppMatch(bundleID: String?, appName: String?) -> Bool {
-                if let bundleID = bundleID {
-                    let bundleLower = bundleID.lowercased()
-                    if installedApps[bundleLower] != nil { return true }
-                    for (_, app) in installedApps {
-                        if app.bundleID.lowercased() == bundleLower { return true }
-                    }
-                }
-                if let appName = appName {
-                    let nameLower = appName.lowercased()
-                    if installedApps["name:\(nameLower)"] != nil { return true }
-                    for (_, app) in installedApps {
-                        if app.name.lowercased() == nameLower { return true }
-                    }
-                }
-                return false
-            }
-            
-            if isInstalledAppMatch(bundleID: match.bundleID, appName: match.appName) {
-                if let appName = match.appName, bundleIDMatchesItemName(match.bundleID) {
-                    return (match.bundleID, appName, .stale)
-                }
-                return (match.bundleID, "Unknown", .stale)
-            }
-            
-            return (match.bundleID, match.appName ?? "Unknown", .orphan)
-        }
-        
-        return (nil, nil, .orphan)
-    }
-    
-    // MARK: - Keyword Extraction
-    
-    nonisolated private static func extractKeywords(from text: String) -> [String] {
-        let textLower = text.lowercased()
-        var keywords: [String] = []
-        
-        let components = textLower.components(separatedBy: CharacterSet(charactersIn: ".-_ "))
-        for component in components where component.count > 3 {
-            keywords.append(component)
-        }
-        
-        let genericWords = [
-            "support", "helper", "agent", "daemon", "service", "plugin", 
-            "extension", "plist", "data", "temp", "application", "framework",
-            "library", "system", "user", "local", "private", "public"
-        ]
-        keywords = keywords.filter { !genericWords.contains($0) }
-        
-        return Array(Set(keywords))
-    }
-    
-    // MARK: - Metadata
-    
-    nonisolated private static func getMDLastOpened(url: URL) -> Date? {
-        let mdItem = MDItemCreate(nil, url.path as CFString)
-        guard let item = mdItem else { return nil }
-        
-        if let date = MDItemCopyAttribute(item, kMDItemLastUsedDate) as? Date {
-            return date
-        }
-        return nil
-    }
-    
-    // MARK: - Risk Calculation
-    
-    nonisolated private static func calculateRisk(
-        status: FossilStatus,
-        lastOpened: Date?,
-        lastModified: Date?,
-        category: FossilCategory,
-        staleThresholdDays: Int
-    ) -> FossilRisk {
-        
-        if status == .orphan { 
-            return .review 
-        }
-        
-        if status == .stale { 
-            return .safe 
-        }
-        
-        let referenceDate = lastOpened ?? lastModified
-        guard let date = referenceDate else { return .caution }
-        
-        let daysSince = Calendar.current.dateComponents([.day], from: date, to: Date()).day ?? 0
-        
-        if daysSince > staleThresholdDays * 2 { return .review }
-        if daysSince > staleThresholdDays { return .caution }
-        return .safe
-    }
-    
-    // MARK: - Actions
-    
-    func moveToTrash(_ fossil: FossilItem) {
+    @discardableResult
+    func moveToTrash(_ fossil: FossilItem) -> Bool {
         do {
-            var resultURL: NSURL? = nil
-            try FileManager.default.trashItem(at: fossil.url, resultingItemURL: &resultURL)
+            try Self.trashWithSystemAuthorization(fossil.url)
             fossil.action = .trashed
             fossils.removeAll { $0.id == fossil.id }
-            print("✅ Moved to Trash: \(fossil.name)")
+            return true
         } catch {
-            requestAdminDeletionIfNeeded(fossil: fossil, originalError: error)
+            if (error as NSError).code != NSUserCancelledError || (error as NSError).domain != NSCocoaErrorDomain {
+                let alert = NSAlert()
+                alert.messageText = "Could Not Move to Trash"
+                alert.informativeText = "\(fossil.name)\n\n\(error.localizedDescription)"
+                alert.alertStyle = .warning
+                alert.runModal()
+            }
+            return false
         }
     }
-    
-    private func moveToTrashWithAdmin(_ fossil: FossilItem) -> (success: Bool, error: NSDictionary?) {
+
+    nonisolated private static func trashWithSystemAuthorization(_ url: URL) throws {
+        let fm = FileManager.default
+        do {
+            try fm.trashItem(at: url, resultingItemURL: nil)
+            return
+        } catch {
+            guard isPermissionError(error as NSError) else { throw error }
+        }
+
+        let trash = fm.homeDirectoryForCurrentUser.appendingPathComponent(".Trash", isDirectory: true)
+        let folder = trash.appendingPathComponent("MacFossils-" + UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let destination = folder.appendingPathComponent(url.lastPathComponent)
+        var moved = false
+        defer {
+            if !moved, (try? fm.contentsOfDirectory(atPath: folder.path))?.isEmpty == true {
+                try? fm.removeItem(at: folder)
+            }
+        }
         let script = """
-        do shell script "mv -f '\\(fossil.url.path.replacingOccurrences(of: "'", with: "'\\\\''"))' ~/.Trash/" with administrator privileges
+        on run argv
+            try
+                do shell script "/bin/mv -n " & quoted form of (item 1 of argv) & " " & quoted form of (item 2 of argv) with administrator privileges
+                return "moved"
+            on error errorMessage number errorNumber
+                if errorNumber is -128 then return "cancelled"
+                error errorMessage number errorNumber
+            end try
+        end run
         """
-        
-        var error: NSDictionary?
-        if let scriptObject = NSAppleScript(source: script) {
-            _ = scriptObject.executeAndReturnError(&error)
-            
-            if let error = error {
-                print("❌ AppleScript error: \(error)")
-                return (false, error)
-            }
-            
-            if !FileManager.default.fileExists(atPath: fossil.url.path) {
-                print("✅ Deleted with admin rights (AppleScript)")
-                return (true, nil)
-            } else {
-                print("⚠️ AppleScript meldet Erfolg, Datei existiert noch")
-            }
-        }
-        
-        return (false, error)
-    }
-    
-    private func requestAdminDeletionIfNeeded(fossil: FossilItem, originalError: Error) {
-        let alert = NSAlert()
-        alert.messageText = "Admin rights required"
-        alert.informativeText = "The item '\(fossil.name)' requires administrator privileges to move to Trash. Do you want to continue?"
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Continue")
-        alert.addButton(withTitle: "Open Settings")
-        alert.addButton(withTitle: "Cancel")
-        
-        let response = alert.runModal()
-        if response == .alertSecondButtonReturn {
-            openAutomationSettings()
-            return
-        }
-        guard response == .alertFirstButtonReturn else { return }
-        
-        let result = moveToTrashWithAdmin(fossil)
-        if result.success {
-            fossil.action = .trashed
-            fossils.removeAll { $0.id == fossil.id }
-            print("✅ Moved to Trash with admin rights: \(fossil.name)")
-            return
-        }
-        
-        let details: String
-        if let error = result.error,
-           let number = error[NSAppleScript.errorNumber] as? Int,
-           number == -1743 {
-            details = "System Settings > Privacy & Security > Automation: allow MacFossils to control System Events."
-        } else {
-            details = originalError.localizedDescription
-        }
-        
-        let errorAlert = NSAlert()
-        errorAlert.messageText = "Error while deleting"
-        errorAlert.informativeText = "System Settings > Privacy & Security > Automation: allow MacFossils to control System Events.\n\nThe file '\(fossil.name)' could not be deleted.\n\nError: \(details)"
-        errorAlert.alertStyle = .warning
-        errorAlert.addButton(withTitle: "OK")
-        errorAlert.addButton(withTitle: "Open Settings")
-        
-        let errorResponse = errorAlert.runModal()
-        if errorResponse == .alertSecondButtonReturn {
-            openFullDiskAccessSettings()
+        let output = Pipe()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", script, url.path, destination.path]
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let message = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if message == "cancelled" { throw CocoaError(.userCancelled) }
+        moved = fm.fileExists(atPath: destination.path)
+            || (try? fm.destinationOfSymbolicLink(atPath: destination.path)) != nil
+        guard process.terminationStatus == 0, moved,
+              !fm.fileExists(atPath: url.path),
+              (try? fm.destinationOfSymbolicLink(atPath: url.path)) == nil else {
+            let detail = message.isEmpty || message == "moved" ? "macOS could not move the selected item to Trash." : message
+            throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError,
+                          userInfo: [NSLocalizedDescriptionKey: detail])
         }
     }
-    
-    private func openAutomationSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
-            NSWorkspace.shared.open(url)
-        }
+
+    nonisolated private static func isPermissionError(_ error: NSError) -> Bool {
+        if error.domain == NSCocoaErrorDomain,
+           [NSFileReadNoPermissionError, NSFileWriteNoPermissionError].contains(error.code) { return true }
+        if error.domain == NSPOSIXErrorDomain,
+           [Int(EACCES), Int(EPERM)].contains(error.code) { return true }
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError { return isPermissionError(underlying) }
+        return false
     }
-    
-    private func openFullDiskAccessSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-    
+
     func applyTag(_ fossil: FossilItem, tagColor: FinderTagColor) {
         do {
             try (fossil.url as NSURL).setResourceValue(
@@ -1120,7 +927,9 @@ class FossilScanner: ObservableObject {
     }
     
     func moveMultipleToTrash(_ items: [FossilItem]) {
-        for item in items { moveToTrash(item) }
+        for item in items {
+            if !moveToTrash(item) { break }
+        }
     }
     
     func applyTagToMultiple(_ items: [FossilItem], tagColor: FinderTagColor) {
@@ -1131,7 +940,5 @@ class FossilScanner: ObservableObject {
         NSWorkspace.shared.selectFile(fossil.url.path, inFileViewerRootedAtPath: fossil.url.deletingLastPathComponent().path)
     }
     
-    func clearIdentificationCache() async {
-        await identifierService.clearAllCache()
-    }
+
 }

@@ -1,35 +1,32 @@
-# 🧩 MacFossils
+![Hero Screenshot](https://online.kevintobler.ch/projectimages/MacFossils-Banner.jpg)
 
-**MacFossils** scans your Mac for leftover files from uninstalled apps and helps you clean up your system.  
-Version **1.0** – developed by **Kevin Tobler** 🌐 [www.kevintobler.ch](https://www.kevintobler.ch)
+# MacFossils for macOS
 
-Over time, macOS accumulates many hidden files such as preferences, caches, launch agents and support data that remain even after an app is removed. These files often stay in your system libraries and can slowly clutter your Mac.
+[![Download MacFossils](https://img.shields.io/badge/Download-MacFossils-blue)](https://github.com/KeepCoolCH/MacFossils/releases/tag/V.1.1)
 
-**MacFossils** searches common locations where applications store their data and identifies **orphaned files** that likely belong to apps that are no longer installed.
-
-The app analyzes bundle identifiers and detects associated applications. **MacFossils** helps you keep your system clean, organized and transparent by showing you what macOS normally hides.
-
----
-
-## 🔄 Changelog
-
-### 🆕 Version 1.x
-- **1.0**
-  - 🧭 Initial release of **MacFossils**
-  - 🖥️ Simple and modern SwiftUI interface
-  - 🍏 Optimized for modern macOS versions and Apple Silicon (macOS 14.6 Sonoma+)
-
----
+**MacFossils** scans common macOS locations for app files, identifies likely leftovers, and shows the evidence behind each cleanup recommendation.
+Version **1.1 (build 2)**.
 
 ## 🚀 Features
 
-- 🔍 Scan macOS for leftover files from removed apps
-- 🦴 Detect orphaned app data ("fossils")
-- 📂 Browse results by category and location
-- ⚠️ Risk indicators to help avoid deleting important files
-- 🔗 Identify associated apps via bundle identifiers
-- 🗑 Move unnecessary files safely to the Trash
-- 🧭 Open file locations directly in Finder
+- **Live scan.** MacFossils discovers installed apps at launch and indexes their associated paths before scanning for files. Results and counts update as files are inspected. Search, category filters and recommendation filters work while a scan is running. Stop a scan to keep its results, then resume it during the same app session.
+- **App attribution.** The file scan and **Installed Apps** share a local index. MacFossils compares bundle IDs, app-group entitlements, documented paths, launch targets, code signatures, package receipts, and file references seen in running processes. Names and vendor identifiers can suggest a relationship when stronger evidence is unavailable. An exact app match takes precedence over weaker hints.
+- **Cleanup recommendations.** The sidebar filters results by recommendation. Each row shows a short reason, and the detail view explains what might happen if the item is removed.
+- **Installed Apps.** Browse removable apps as they are discovered. Selecting an app prioritises its path search and lists the associated files with their evidence. Protected macOS apps remain part of the scan inventory and are hidden from this uninstall list.
+- **Review and remove.** Reveal items in Finder, apply Finder colour tags, or move selected items to the Trash. In **Installed Apps**, eligible associated paths are selected by default once verified. You can deselect individual paths before confirming. Shared group containers and uncertain path matches are excluded from the uninstall selection.
+
+## Cleanup recommendations
+
+| Recommendation | Meaning |
+|----------------|---------|
+| **Cleanup candidate** | A likely orphan in Caches, Logs, or Saved Application State that meets the configured inactivity threshold. Inspection must be complete, with no detected user data or symbolic links. |
+| **Check first** | Review this item before removing it. Examples include background jobs and likely orphans that may contain settings or user data. |
+| **Keep** | An installed app, active reference, or matching app relationship supports keeping the item. Check the reason to see whether the relationship identifies a specific app. |
+| **Unclear** | The available evidence does not support a cleanup recommendation. |
+
+**Likely orphans** shows entries with evidence that their owner or required program is missing. A likely orphan can still require **Check first**, for example when it contains settings or is a background job.
+
+**Old Unassigned Data** in the sidebar shows older unresolved and likely orphaned items across categories. Its count updates during the scan. Use **All Categories** to return to the full results.
 
 ---
 
@@ -53,31 +50,53 @@ MacFossils scans common macOS directories where applications store their data.
 | `~/Library/LaunchAgents` | User-level background services that start automatically |
 | `/Library/LaunchAgents` | System-wide background services available to all users |
 | `/Library/LaunchDaemons` | System daemons that run with elevated privileges |
-| `~/Library/Preferences` | Application settings stored as .plist files |
+| `~/Library/Preferences` and `~/Library/Preferences/ByHost` | Application settings and preferences tied to this Mac |
 | `~/Library/Caches` | Temporary cache data created by applications |
-| `~/Library/Containers` | Sandboxed app containers used by Mac App Store apps |
+| `~/Library/Containers` | Data containers for sandboxed apps |
+| `~/Library/Group Containers` | Shared containers protected while a verified group member is present |
 | `~/Library/Saved Application State` | Stored window and session states for applications |
 | `~/Library/Logs` | Log files generated by applications |
 
-MacFossils does not delete anything automatically. All detected files can be reviewed before removal.
+MacFossils keeps the scan and its history local. The history-based rule looks for a previously verified owner that is absent across repeated scans and at least seven days without observed changes. An old entry can also qualify without prior history if inspection is complete and its identity is supported by container metadata, a full app identifier, a documented data path, or an installation receipt for the exact path. This includes qualifying folders under Application Support. An unavailable app location can prevent this assessment. Age alone is not enough. A paused scan keeps results in memory. Evidence from that scan is saved only when it completes, in `~/Library/Application Support/MacFossils/scan-history-v1.json`. Starting a new scan replaces the paused session.
 
-Always verify items before deleting them to avoid removing files still used by active applications.
+Activity dates reflect observed modifications or opens. They do not provide a complete record of reads. Directory inspection is bounded. If the inspection is incomplete, the displayed size is a lower bound and the item cannot qualify as a historical orphan on that scan. See **Scan notices** for coverage gaps.
+
+Use **Settings** to adjust the activity threshold, add app locations, or enter confirmed links between old and current bundle, helper, or package identifiers.
+
+## Permissions and removal
+
+If macOS denies access to a sampled app container at launch, MacFossils offers a shortcut to **Full Disk Access** in System Settings. The shortcut is also available in the app’s settings. You grant access in System Settings. The scan can run with limited access, and a successful startup check does not guarantee access to every file.
+
+MacFossils moves items to the Trash only after confirmation. If a move fails because of file permissions, MacFossils can ask macOS to display its administrator dialog. If authorised, MacFossils can place the item in a unique folder inside your regular Trash to avoid overwriting an existing item. System protections can still prevent the move. Confirming an app uninstall during a scan pauses the scan so you can resume it afterwards.
 
 ---
 
 ## 🔧 Installation
 
-1. Download the latest **MacFossils.app** release
-2. Move **MacFossils.app** to your **Applications** folder
-3. Launch the app
-4. Allow the app to access the required files
-5. Scan your Mac for app leftovers
-6. Analyze and remove old app leftovers
-5. Done – Your Mac is now "fossils"-free!
+Requires **macOS 14.6 Sonoma or newer**.
 
-> 🧱 Requires macOS 14.6 Sonoma or newer
+1. Download [MacFossils](https://github.com/KeepCoolCH/MacFossils/releases/tag/V.1.1) or build the project in Xcode.
+2. Move the downloaded `MacFossils.app` to **Applications** and open it.
+3. Choose **Installed Apps** to inspect a specific app, or select **Start Scan** to scan the supported locations.
 
----
+## App updates
+
+Click **Check for Updates** next to the version and build number at the bottom of the sidebar, use **MacFossils → Check for App Updates…**, or enable daily checks in **Settings → App Updates**. Automatic checks are off by default. MacFossils compares the version and build number with the installed app. Available downloads open in the browser for manual installation.
+
+
+## 🔄 Changelog
+
+- **1.1 (build 2)** adds live app discovery and scan results, a shared path index, evidence-based cleanup recommendations, local history, **Old Unassigned Data**, pause and resume, an **Installed Apps** view with selective uninstall, and JSON update checks.
+
+## Validation
+
+Run the deterministic fixture checks from the repository root:
+
+```sh
+bash Tests/run-tests.sh
+```
+
+The checks cover app attribution, shared containers, launch targets, local history, live filters, and repeated stop and resume. They use temporary files and leave the user’s scan history untouched.
 
 ## 🧑‍💻 Developer
 

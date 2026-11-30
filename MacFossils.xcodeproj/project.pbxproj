@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A1000013 = {isa = PBXBuildFile; fileRef = B1000013; };
+		A1000012 = {isa = PBXBuildFile; fileRef = B1000012; };
 		A1000001 /* MacFossilsApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000001 /* MacFossilsApp.swift */; };
 		A1000002 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000002 /* ContentView.swift */; };
 		A1000003 /* FossilScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000003 /* FossilScanner.swift */; };
@@ -17,11 +19,12 @@
 		A1000008 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B1000008 /* Assets.xcassets */; };
 		A1000010 /* InstalledAppScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000010 /* InstalledAppScanner.swift */; };
 		A1000011 /* TagActionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000011 /* TagActionView.swift */; };
-		FA298C6E2F5C2B4C0082E47E /* AppIdentifierService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA298C6D2F5C2B4C0082E47E /* AppIdentifierService.swift */; };
 		FA298C702F5C2B9A0082E47E /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA298C6F2F5C2B9A0082E47E /* SettingsView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		B1000013 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdateController.swift; sourceTree = "<group>"; };
+		B1000012 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FossilAnalysis.swift; sourceTree = "<group>"; };
 		B1000001 /* MacFossilsApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacFossilsApp.swift; sourceTree = "<group>"; };
 		B1000002 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		B1000003 /* FossilScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FossilScanner.swift; sourceTree = "<group>"; };
@@ -35,7 +38,6 @@
 		B1000011 /* TagActionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TagActionView.swift; sourceTree = "<group>"; };
 		C1000001 /* MacFossils.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MacFossils.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		C1000002 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
-		FA298C6D2F5C2B4C0082E47E /* AppIdentifierService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppIdentifierService.swift; sourceTree = "<group>"; };
 		FA298C6F2F5C2B9A0082E47E /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -64,6 +66,8 @@
 				B1000001 /* MacFossilsApp.swift */,
 				B1000002 /* ContentView.swift */,
 				B1000003 /* FossilScanner.swift */,
+				B1000012,
+				B1000013,
 				B1000004 /* FossilItem.swift */,
 				B1000005 /* FossilRowView.swift */,
 				B1000006 /* SidebarView.swift */,
@@ -73,7 +77,6 @@
 				B1000008 /* Assets.xcassets */,
 				B1000009 /* MacFossils.entitlements */,
 				C1000002 /* Info.plist */,
-				FA298C6D2F5C2B4C0082E47E /* AppIdentifierService.swift */,
 				FA298C6F2F5C2B9A0082E47E /* SettingsView.swift */,
 			);
 			path = MacFossils;
@@ -115,7 +118,7 @@
 			attributes = {
 				BuildIndependentTargetsInParallel = 1;
 				LastSwiftUpdateCheck = 1500;
-				LastUpgradeCheck = 2630;
+				LastUpgradeCheck = 2710;
 				TargetAttributes = {
 					F1000001 = {
 						CreatedOnToolsVersion = 15.0;
@@ -158,8 +161,9 @@
 			files = (
 				A1000001 /* MacFossilsApp.swift in Sources */,
 				A1000002 /* ContentView.swift in Sources */,
-				FA298C6E2F5C2B4C0082E47E /* AppIdentifierService.swift in Sources */,
 				A1000003 /* FossilScanner.swift in Sources */,
+				A1000012,
+				A1000013,
 				A1000004 /* FossilItem.swift in Sources */,
 				A1000005 /* FossilRowView.swift in Sources */,
 				A1000006 /* SidebarView.swift in Sources */,
@@ -181,13 +185,13 @@
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
 				AUTOMATION_APPLE_EVENTS = YES;
 				CODE_SIGN_ENTITLEMENTS = MacFossils/MacFossils.entitlements;
-				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "-";
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEAD_CODE_STRIPPING = YES;
 				ENABLE_APP_SANDBOX = NO;
-				ENABLE_HARDENED_RUNTIME = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_USER_SELECTED_FILES = readwrite;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = MacFossils/Info.plist;
@@ -198,7 +202,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.6;
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.macfossils.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -214,13 +218,13 @@
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
 				AUTOMATION_APPLE_EVENTS = YES;
 				CODE_SIGN_ENTITLEMENTS = MacFossils/MacFossils.entitlements;
-				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "-";
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEAD_CODE_STRIPPING = YES;
 				ENABLE_APP_SANDBOX = NO;
-				ENABLE_HARDENED_RUNTIME = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_USER_SELECTED_FILES = readwrite;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = MacFossils/Info.plist;
@@ -231,7 +235,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.6;
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.macfossils.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -274,11 +278,11 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				DEAD_CODE_STRIPPING = NO;
+				DEAD_CODE_STRIPPING = YES;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = RYPSKH8HG5;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
-				ENABLE_TESTABILITY = NO;
+				ENABLE_TESTABILITY = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu17;
 				GCC_DYNAMIC_NO_PIC = NO;
@@ -299,7 +303,7 @@
 				MACOSX_DEPLOYMENT_TARGET = 14.6;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
-				ONLY_ACTIVE_ARCH = NO;
+				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = macosx;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
@@ -342,7 +346,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				DEAD_CODE_STRIPPING = NO;
+				DEAD_CODE_STRIPPING = YES;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = RYPSKH8HG5;
 				ENABLE_NS_ASSERTIONS = NO;

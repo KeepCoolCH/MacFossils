@@ -2,6 +2,8 @@ import SwiftUI
 
 struct SidebarView: View {
     @EnvironmentObject var scanner: FossilScanner
+    @Binding var showAppFiles: Bool
+    @ObservedObject private var updates = AppUpdateController.shared
     
     private let iconColumnWidth: CGFloat = 18
     private let valueColumnWidth: CGFloat = 64
@@ -12,8 +14,44 @@ struct SidebarView: View {
         scanner.isScanning ? scanner.totalScannedItems : scanner.fossils.count
     }
     
+    private var versionLabel: String? {
+        guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+              !version.isEmpty else { return nil }
+        if let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String, !build.isEmpty {
+            return "Version \(version) (\(build))"
+        }
+        return "Version \(version)"
+    }
+
     var body: some View {
         List(selection: $scanner.selectedCategory) {
+            Section {
+                Button {
+                    showAppFiles = true
+                } label: {
+                    Label {
+                        HStack {
+                            Text("Installed Apps")
+                            Spacer()
+                            Text(scanner.removableAppCount.formatted())
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: valueColumnWidth, alignment: .trailing)
+                        }
+                    } icon: {
+                        Image(systemName: "square.stack.3d.up")
+                            .frame(width: iconColumnWidth)
+                    }
+                    .contentShape(Rectangle())
+                    .padding(.vertical, 4)
+                    .padding(.trailing, 8)
+                    .font(.callout)
+                    .readWidth()
+                }
+                .buttonStyle(.plain)
+                .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
+            }
+
             Section {
                 let totalSize = scanner.fossils.reduce(0) { $0 + $1.fileSize }
                 VStack(alignment: .leading, spacing: 8) {
@@ -39,7 +77,7 @@ struct SidebarView: View {
                         icon: "internaldrive.fill",
                         color: .green,
                         label: "Size",
-                        value: ByteCountFormatter.string(fromByteCount: totalSize, countStyle: .file),
+                        value: FossilItem.formatSize(totalSize),
                         isDimmed: totalSize == 0,
                         iconColumnWidth: iconColumnWidth,
                         valueColumnWidth: valueColumnWidth
@@ -71,10 +109,11 @@ struct SidebarView: View {
                 .padding(.vertical, 4)
                 .padding(.trailing, 8)
                 .font(.callout)
+                .opacity(liveTotalCount == 0 ? 0.45 : 1)
                 .readWidth()
                 .listRowBackground(
                     Group {
-                        if scanner.selectedCategory == nil {
+                        if liveTotalCount > 0 && scanner.selectedCategory == nil && scanner.cleanupFilter == nil && !scanner.showOldUnassigned {
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(Color.accentColor.opacity(0.15))
                                 .padding(.horizontal, 6)
@@ -87,10 +126,13 @@ struct SidebarView: View {
                 .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
                 .onTapGesture {
                     scanner.selectedCategory = nil
+                    scanner.cleanupFilter = nil
+                    scanner.showOldUnassigned = false
                 }
                 
+                let categoryCounts = scanner.categoryCounts
                 ForEach(FossilCategory.allCases) { category in
-                    let count = scanner.categoryCounts[category] ?? 0
+                    let count = categoryCounts[category] ?? 0
                     Label {
                         HStack {
                             Text(category.rawValue)
@@ -126,6 +168,8 @@ struct SidebarView: View {
                     .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
                     .onTapGesture {
                         scanner.selectedCategory = category
+                        scanner.cleanupFilter = nil
+                        scanner.showOldUnassigned = false
                     }
                 }
             } header: {
@@ -133,30 +177,92 @@ struct SidebarView: View {
             }
             
             Section {
-                ForEach([FossilRisk.review, .caution, .safe], id: \.rawValue) { risk in
-                    let count = scanner.fossils.filter { $0.risk == risk }.count
-                    HStack {
-                        Image(systemName: risk.icon)
-                            .foregroundStyle(Color(risk.color))
-                            .frame(width: iconColumnWidth, alignment: .center)
-                        Text(risk.rawValue)
-                        Spacer()
-                        Text("\(count)")
-                            .font(.callout.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .frame(width: valueColumnWidth, alignment: .trailing)
+                Button {
+                    scanner.selectedCategory = nil
+                    scanner.cleanupFilter = nil
+                    scanner.showOldUnassigned = true
+                } label: {
+                    Label {
+                        HStack {
+                            Text("Old Unassigned Data")
+                            Spacer()
+                            Text(scanner.oldUnassignedCount.formatted())
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: valueColumnWidth, alignment: .trailing)
+                        }
+                    } icon: {
+                        Image(systemName: "clock.badge.questionmark")
+                            .frame(width: iconColumnWidth)
                     }
+                    .contentShape(Rectangle())
                     .padding(.trailing, 8)
                     .font(.callout)
-                    .opacity(count == 0 ? 0.4 : 1)
+                }
+                .buttonStyle(.plain)
+                .opacity(scanner.oldUnassignedCount == 0 ? 0.45 : 1)
+                .listRowBackground(scanner.showOldUnassigned ? Color.accentColor.opacity(0.15) : Color.clear)
+                .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
+                .help("Show older items with no confirmed installed owner")
+                ForEach(CleanupRecommendation.allCases, id: \.self) { recommendation in
+                    let count = scanner.fossils.filter { $0.recommendation == recommendation }.count
+                    Button {
+                        scanner.selectedCategory = nil
+                        scanner.showOldUnassigned = false
+                        scanner.cleanupFilter = recommendation
+                    } label: {
+                        HStack {
+                            Image(systemName: recommendation.icon)
+                                .foregroundStyle(Color(recommendation.color))
+                                .frame(width: iconColumnWidth)
+                            Text(recommendation.rawValue)
+                            Spacer()
+                            Text(count.formatted())
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: valueColumnWidth, alignment: .trailing)
+                        }
+                        .contentShape(Rectangle())
+                        .padding(.trailing, 8)
+                        .font(.callout)
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(count == 0 ? 0.45 : 1)
+                    .listRowBackground(scanner.cleanupFilter == recommendation ? Color.accentColor.opacity(0.15) : Color.clear)
                     .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
-                    .readWidth()
+                    .help("Show only items with this recommendation")
                 }
             } header: {
-                Text("By Risk")
+                Text("Cleanup Recommendations")
             }
         }
         .listStyle(.sidebar)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let versionLabel {
+                VStack(spacing: 0) {
+                    Divider()
+                    HStack(spacing: 8) {
+                        Text(versionLabel)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if updates.checking {
+                            ProgressView().controlSize(.small)
+                                .accessibilityLabel("Checking for updates")
+                        }
+                        Button("Check for Updates") { updates.check() }
+                            .controlSize(.small)
+                            .disabled(updates.checking)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                }
+                .background {
+                    Color(nsColor: .windowBackgroundColor)
+                        .overlay(Color.primary.opacity(0.06))
+                }
+            }
+        }
         .onPreferenceChange(SidebarWidthPreferenceKey.self) { value in
             if value > measuredWidth {
                 measuredWidth = value

@@ -2,23 +2,12 @@ import Foundation
 import AppKit
 import Security
 
-class InstalledAppScanner {
-    
-    struct InstalledApp {
-        let name: String
-        let bundleID: String
-        let url: URL
-        let version: String?
-    }
-    
-    private var authorizationRef: AuthorizationRef?
-    
+final class InstalledAppScanner {
     static let appleOwnedPrefixes: [String] = [
         "com.apple.",
         "com.Apple.",
         "com.iTunes",
-        "com.iCloud",
-        "com.osxfuse"
+        "com.iCloud"
     ]
     
     static let appleOwnedFolderNames: [String] = [
@@ -52,609 +41,344 @@ class InstalledAppScanner {
         "NGL"
     ]
     
-    func scanInstalledApps() -> [String: InstalledApp] {
-        print("🔍 Starting app scan...")
-        var apps: [String: InstalledApp] = [:]
-        
-        print("🔍 Requesting admin authorization...")
-        requestAdminAuthorization()
-        print("✅ Admin authorization completed")
-        
-        let searchPaths: [String] = [
-            "/Applications",
-            "/Applications/Utilities",
-            NSHomeDirectory() + "/Applications",
-        ]
-        
-        for path in searchPaths {
-            print("🔍 Scanning directory: \(path)")
+    struct InstalledApp: Codable, Hashable {
+        let name: String
+        let bundleID: String
+        let url: URL
+    }
+
+    struct Inventory {
+        var owners: [String: [InstalledApp]] = [:]
+        var appGroupMembers: [String: Set<InstalledApp>] = [:]
+        var names: [String: [InstalledApp]] = [:]
+        var homebrewExecutable: URL?
+        var appFileIndex: AppFileIndex?
+        var appSupportPaths: [String: Set<InstalledApp>] = [:]
+        var apps: [InstalledApp] = []
+        var identifierLinks = LocalIdentifierLinks()
+        var signedComponents: [SigningIdentity: [InstalledApp: URL]] = [:]
+        var appsByTeam: [String: Set<InstalledApp>] = [:]
+        var openFilesByPath: [String: [OpenFileUse]] = [:]
+
+        mutating func indexOpenFiles(_ files: [OpenFileUse], roots: [URL]) {
+            let paths = Set(roots.map { $0.resolvingSymlinksInPath().path })
+            for file in files {
+                let components = URL(fileURLWithPath: file.path).pathComponents
+                var parent = ""
+                for component in components.dropFirst() {
+                    let child = parent + "/" + component
+                    if paths.contains(parent) { openFilesByPath[child, default: []].append(file) }
+                    parent = child
+                }
+            }
+        }
+
+        var launchReferences: [LaunchReference] = []
+        var receipts: Set<String> = []
+        var warnings: [String] = []
+
+        mutating func add(_ app: InstalledApp, identifier: String) {
+            let key = identifier.lowercased()
+            if !(owners[key] ?? []).contains(app) {
+                owners[key, default: []].append(app)
+            }
+            if !apps.contains(app) { apps.append(app) }
+            addName(app.name, for: app)
+        }
+
+        mutating func addName(_ name: String, for app: InstalledApp) {
+            let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty, !(names[key] ?? []).contains(app) else { return }
+            names[key, default: []].append(app)
+        }
+    }
+
+    private var visited: Set<String> = []
+    private let checkpoint: @Sendable () -> Void
+    private let onApp: @Sendable (InstalledApp) -> Void
+
+    init(checkpoint: @escaping @Sendable () -> Void = {}, onApp: @escaping @Sendable (InstalledApp) -> Void = { _ in }) {
+        self.checkpoint = checkpoint
+        self.onApp = onApp
+    }
+
+    func scanInstalledApps(additionalPaths: [String] = []) -> Inventory {
+        visited.removeAll()
+        var inventory = Inventory()
+        inventory.homebrewExecutable = Self.findHomebrew()
+        let roots = ["/Applications", NSHomeDirectory() + "/Applications", "/System/Applications"]
+        for path in Array(Set(roots + additionalPaths)).sorted() {
+            if Task.isCancelled { return inventory }
             let url = URL(fileURLWithPath: path)
-            scanDirectory(url, into: &apps)
+            if !FileManager.default.fileExists(atPath: path) {
+                if additionalPaths.contains(path) {
+                    inventory.warnings.append("App location unavailable: \(path)")
+                }
+                continue
+            }
+            scanDirectory(url, into: &inventory)
         }
-        print("✅ Directory scanning completed")
-        
-        print("🔍 Scanning via Workspace...")
-        scanViaWorkspace(into: &apps)
-        print("✅ Workspace scan completed")
-        
-        print("🔍 Scanning LaunchServices database...")
-        scanLaunchServicesDatabase(into: &apps)
-        print("✅ LaunchServices scan completed")
-        
-        print("🔍 Scanning running processes...")
-        scanRunningProcesses(into: &apps)
-        print("✅ Running processes scan completed")
-        
-        print("🔍 Scanning receipts directory...")
-        scanReceiptsDirectory(into: &apps)
-        print("✅ Receipts scan completed")
-        
-        print("🔍 Scanning Application Support...")
-        scanApplicationSupportForAppTraces(into: &apps)
-        print("✅ Application Support scan completed")
-        
-        print("🔍 Scanning frameworks...")
-        scanFrameworks(into: &apps)
-        print("✅ Frameworks scan completed")
-        
-        print("🔍 Scanning system tools...")
-        scanSystemTools(into: &apps)
-        print("✅ System tools scan completed")
-        
-        print("🔍 Scanning Homebrew and MacPorts...")
-        scanHomebrewAndMacPorts(into: &apps)
-        print("✅ Homebrew/MacPorts scan completed")
-        
-        print("🔍 Cleaning up authorization...")
-        cleanupAuthorization()
-        print("✅ App scan fully completed with \(apps.count) entries")
-        
-        return apps
+        for app in NSWorkspace.shared.runningApplications {
+            if Task.isCancelled { return inventory }
+            if let url = app.bundleURL { scanBundle(url, parent: nil, into: &inventory) }
+        }
+        for path in [NSHomeDirectory() + "/Library/Receipts", "/Library/Receipts", "/var/db/receipts"] {
+            if Task.isCancelled { return inventory }
+            if Task.isCancelled { return inventory }
+            let url = URL(fileURLWithPath: path)
+            guard FileManager.default.fileExists(atPath: path) else { continue }
+            do {
+                for receipt in try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
+                    inventory.receipts.insert(receipt.deletingPathExtension().lastPathComponent.lowercased())
+                }
+            } catch {
+                inventory.warnings.append("Install history could not be read: \(path)")
+            }
+        }
+        for path in ["/opt/homebrew/Cellar", "/usr/local/Cellar", "/opt/homebrew/Caskroom", "/usr/local/Caskroom", "/opt/local/bin", "/opt/homebrew/bin", "/usr/local/bin", NSHomeDirectory() + "/.local/bin", "/Library/Frameworks", NSHomeDirectory() + "/Library/Frameworks", "/Library/Java/JavaVirtualMachines"] {
+            if Task.isCancelled { return inventory }
+            let url = URL(fileURLWithPath: path)
+            guard FileManager.default.fileExists(atPath: path) else { continue }
+            do {
+                for item in try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
+                    let name = item.deletingPathExtension().lastPathComponent
+                    let app = InstalledApp(name: name, bundleID: "local-tool.\(name)", url: item)
+                    inventory.names[name.lowercased(), default: []].append(app)
+                }
+            } catch {
+                inventory.warnings.append("Tool location could not be read: \(path)")
+            }
+        }
+        return inventory
     }
-    
-    // MARK: - Authorization
-    
-    private func requestAdminAuthorization() {
-        print("⚠️ Admin authorization skipped (background thread compatibility)")
-        return
-    }
-    
-    private func cleanupAuthorization() {
-        return
-    }
-    
-    private var hasAdminRights: Bool {
-        return false
-    }
-    
-    private func scanDirectory(_ url: URL, into apps: inout [String: InstalledApp]) {
-        guard let contents = try? FileManager.default.contentsOfDirectory(
+
+    private func scanDirectory(_ url: URL, into inventory: inout Inventory) {
+        if url.pathExtension == "app" {
+            scanBundle(url, parent: nil, into: &inventory)
+            return
+        }
+        var failed = false
+        guard let enumerator = FileManager.default.enumerator(
             at: url,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else { return }
-        
-        for item in contents {
-            if item.pathExtension == "app" {
-                if let bundle = Bundle(url: item),
-                   let bundleID = bundle.bundleIdentifier {
-                    let app = InstalledApp(
-                        name: item.deletingPathExtension().lastPathComponent,
-                        bundleID: bundleID,
-                        url: item,
-                        version: bundle.infoDictionary?["CFBundleShortVersionString"] as? String
-                    )
-                    apps[bundleID.lowercased()] = app
-                    let nameLower = item.deletingPathExtension().lastPathComponent.lowercased()
-                    apps["name:\(nameLower)"] = app
-                    
-                    let appNameKeywords = extractComponentKeywords(from: app.name)
-                    for keyword in appNameKeywords where keyword.count >= 3 {
-                        apps["keyword:\(keyword)"] = app
-                    }
-                    
-                    let bundleComponents = bundleID.components(separatedBy: ".")
-                    for component in bundleComponents where component.count > 3 {
-                        let componentLower = component.lowercased()
-                        let skip = ["com", "org", "net", "app", "apps", "application"]
-                        if !skip.contains(componentLower) {
-                            apps["keyword:\(componentLower)"] = app
-                        }
-                    }
-                    
-                    scanAppBundleContents(item, mainApp: app, into: &apps)
+            includingPropertiesForKeys: [.isSymbolicLinkKey],
+            options: [.skipsHiddenFiles, .skipsPackageDescendants],
+            errorHandler: { _, _ in failed = true; return true }
+        ) else {
+            inventory.warnings.append("App location could not be read: \(url.path)")
+            return
+        }
+        for case let item as URL in enumerator {
+            if Task.isCancelled { return }
+            if item.pathExtension == "app" { scanBundle(item, parent: nil, into: &inventory) }
+        }
+        if failed { inventory.warnings.append("Some apps could not be inspected in \(url.path)") }
+    }
+
+    private func scanBundle(_ url: URL, parent: InstalledApp?, into inventory: inout Inventory) {
+        checkpoint()
+        guard !Task.isCancelled else { return }
+        let canonical = url.resolvingSymlinksInPath().standardizedFileURL
+        guard visited.insert(canonical.path).inserted else { return }
+        guard let bundle = Bundle(url: canonical), let id = bundle.bundleIdentifier else {
+            inventory.warnings.append("App identity could not be read: \(url.path)")
+            return
+        }
+        let owner = parent ?? InstalledApp(name: url.deletingPathExtension().lastPathComponent, bundleID: id, url: canonical)
+        inventory.add(owner, identifier: id)
+        if parent == nil {
+            onApp(owner)
+            for key in ["CFBundleName", "CFBundleDisplayName"] {
+                for metadata in [bundle.infoDictionary, bundle.localizedInfoDictionary] {
+                    if let name = metadata?[key] as? String { inventory.addName(name, for: owner) }
                 }
             }
         }
-    }
-    
-    private func scanViaWorkspace(into apps: inout [String: InstalledApp]) {
-        let appDirs = [
-            URL(fileURLWithPath: "/Applications"),
-            URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Applications"),
-            URL(fileURLWithPath: "/System/Applications"),
-        ]
-        
-        for dir in appDirs {
-            guard let enumerator = FileManager.default.enumerator(
-                at: dir,
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
-            ) else { continue }
-            
-            for case let fileURL as URL in enumerator {
-                guard fileURL.pathExtension == "app" else { continue }
-                guard let bundle = Bundle(url: fileURL),
-                      let bundleID = bundle.bundleIdentifier else { continue }
-                guard !InstalledAppScanner.isAppleOwned(bundleID: bundleID) else { continue }
-                
-                let app = InstalledApp(
-                    name: fileURL.deletingPathExtension().lastPathComponent,
-                    bundleID: bundleID,
-                    url: fileURL,
-                    version: bundle.infoDictionary?["CFBundleShortVersionString"] as? String
-                )
-                apps[bundleID.lowercased()] = app
-                let nameLower = fileURL.deletingPathExtension().lastPathComponent.lowercased()
-                apps["name:\(nameLower)"] = app
-                
-                let appNameKeywords = extractComponentKeywords(from: app.name)
-                for keyword in appNameKeywords where keyword.count >= 3 {
-                    apps["keyword:\(keyword)"] = app
-                }
-                
-                let bundleComponents = bundleID.components(separatedBy: ".")
-                for component in bundleComponents where component.count > 3 {
-                    let componentLower = component.lowercased()
-                    let skip = ["com", "org", "net", "app", "apps", "application"]
-                    if !skip.contains(componentLower) {
-                        apps["keyword:\(componentLower)"] = app
-                    }
-                }
-                
-                scanAppBundleContents(fileURL, mainApp: app, into: &apps)
+        if let metadata = bundle.infoDictionary {
+            for path in Self.applicationSupportReferences(in: metadata) {
+                inventory.appSupportPaths[path, default: []].insert(owner)
             }
         }
-    }
-    
-    static func isAppleOwned(bundleID: String) -> Bool {
-        return appleOwnedPrefixes.contains { bundleID.lowercased().hasPrefix($0.lowercased()) }
-    }
-    
-    static func isAppleOwnedFolder(name: String) -> Bool {
-        let lower = name.lowercased()
-        
-        if appleOwnedFolderNames.contains(where: { $0.lowercased() == lower }) {
-            return true
+        if let signature = SigningIdentity.read(canonical) {
+            inventory.signedComponents[signature, default: [:]][owner] = canonical
+            if parent == nil { inventory.appsByTeam[signature.team, default: []].insert(owner) }
         }
-        if appleOwnedPrefixes.contains(where: { lower.hasPrefix($0.lowercased()) }) {
-            return true
+        for group in Self.applicationGroups(at: canonical) {
+            inventory.appGroupMembers[group.lowercased(), default: []].insert(owner)
+            inventory.add(owner, identifier: group)
         }
-        return false
-    }
-    
-    // MARK: - Bundle Content Scanning
-    
-    private func scanAppBundleContents(_ appURL: URL, mainApp: InstalledApp, into apps: inout [String: InstalledApp]) {
-        let subpaths = [
-            "Contents/Helpers",
-            "Contents/Library/LoginItems",
-            "Contents/Library/LaunchServices",
-            "Contents/MacOS",
-            "Contents/Frameworks",
-            "Contents/PlugIns",
-            "Contents/XPCServices",
-            "Contents/Resources",
-        ]
-        
-        for subpath in subpaths {
-            let dirURL = appURL.appendingPathComponent(subpath)
-            
-            guard FileManager.default.isReadableFile(atPath: dirURL.path) else { continue }
-            guard FileManager.default.fileExists(atPath: dirURL.path) else { continue }
-            
-            guard let contents = try? FileManager.default.contentsOfDirectory(
-                at: dirURL,
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: []
-            ) else { continue }
-            
-            for item in contents {
-                let itemName = item.deletingPathExtension().lastPathComponent
-                let itemNameLower = itemName.lowercased()
-                
-                let tooGeneric = ["helper", "agent", "daemon", "service", "updater", "launcher"]
-                if tooGeneric.contains(itemNameLower) { continue }
-                
-                if itemNameLower.count > 3 {
-                    apps["helper:\(itemNameLower)"] = mainApp
-                }
-                
-                if item.pathExtension == "app" || item.pathExtension == "xpc" {
-                    if let bundle = Bundle(url: item),
-                       let bundleID = bundle.bundleIdentifier {
-                        apps[bundleID.lowercased()] = mainApp
-                    }
-                }
-                
-                let keywords = extractComponentKeywords(from: itemName)
-                for keyword in keywords {
-                    if keyword.count > 4 {
-                        apps["keyword:\(keyword)"] = mainApp
+        for subpath in ["Contents/Helpers", "Contents/Library", "Contents/PlugIns", "Contents/XPCServices", "Contents/Frameworks"] {
+            let directory = canonical.appendingPathComponent(subpath)
+            guard FileManager.default.fileExists(atPath: directory.path) else { continue }
+            var failed = false
+            if let enumerator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, _ in failed = true; return true }) {
+                for case let child as URL in enumerator {
+                    checkpoint()
+                    if Task.isCancelled { return }
+                    if ["app", "xpc", "appex"].contains(child.pathExtension) {
+                        scanBundle(child, parent: owner, into: &inventory)
+                    } else if let values = try? child.resourceValues(forKeys: [.isRegularFileKey, .isExecutableKey]),
+                              values.isRegularFile == true, values.isExecutable == true,
+                              let signature = SigningIdentity.read(child) {
+                        inventory.signedComponents[signature, default: [:]][owner] = child
                     }
                 }
             }
-        }
-        
-        let infoPlistURL = appURL.appendingPathComponent("Contents/Info.plist")
-        if FileManager.default.isReadableFile(atPath: infoPlistURL.path),
-           let plist = NSDictionary(contentsOf: infoPlistURL) as? [String: Any] {
-            scanPlistForBundleIDs(plist, mainApp: mainApp, into: &apps)
+            if failed { inventory.warnings.append("Some components could not be inspected: \(directory.path)") }
         }
     }
-    
-    private func extractComponentKeywords(from name: String) -> [String] {
-        var keywords: [String] = []
-        let lower = name.lowercased()
-        
-        let camelCasePattern = "([a-z])([A-Z])"
-        if let regex = try? NSRegularExpression(pattern: camelCasePattern) {
-            let range = NSRange(location: 0, length: name.utf16.count)
-            let separated = regex.stringByReplacingMatches(
-                in: name,
-                range: range,
-                withTemplate: "$1 $2"
-            ).lowercased()
-            
-            let components = separated.components(separatedBy: CharacterSet(charactersIn: " -_."))
-            keywords.append(contentsOf: components.filter { $0.count >= 3 })
-        }
-        
-        let components = lower.components(separatedBy: CharacterSet(charactersIn: "-_."))
-        keywords.append(contentsOf: components.filter { $0.count >= 3 })
-        
-        return Array(Set(keywords))
-    }
-    
-    private func scanPlistForBundleIDs(_ plist: [String: Any], mainApp: InstalledApp, into apps: inout [String: InstalledApp]) {
-        func scanValue(_ value: Any) {
-            if let string = value as? String {
-                if string.contains(".") && !string.contains("/") && string.count > 5 {
-                    let components = string.components(separatedBy: ".")
-                    if components.count >= 2 && !components.contains(where: { $0.isEmpty }) {
-                        apps[string.lowercased()] = mainApp
-                    }
-                }
-            } else if let dict = value as? [String: Any] {
-                for (_, dictValue) in dict {
-                    scanValue(dictValue)
-                }
+
+    static func applicationSupportReferences(in value: Any, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Set<String> {
+        let userRoot = home.appendingPathComponent("Library/Application Support").standardizedFileURL.path
+        let systemRoot = "/Library/Application Support"
+        var paths: Set<String> = []
+        func visit(_ value: Any) {
+            if let dictionary = value as? [String: Any] {
+                dictionary.values.forEach(visit)
             } else if let array = value as? [Any] {
-                for arrayValue in array {
-                    scanValue(arrayValue)
+                array.forEach(visit)
+            } else if let string = value as? String {
+                let path = string.hasPrefix("~/") ? home.path + String(string.dropFirst()) : string
+                guard path.hasPrefix(userRoot + "/") || path.hasPrefix(systemRoot + "/") else { return }
+                let canonical = URL(fileURLWithPath: path).standardizedFileURL.path
+                if canonical.hasPrefix(userRoot + "/") || canonical.hasPrefix(systemRoot + "/") {
+                    paths.insert(canonical)
                 }
             }
         }
-        
-        scanValue(plist)
+        visit(value)
+        return paths
     }
-    
-    // MARK: - Additional Data Sources
-    
-    private func scanLaunchServicesDatabase(into apps: inout [String: InstalledApp]) {
-        return
+
+    static func applicationGroups(at url: URL) -> [String] {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code else { return [] }
+        var information: CFDictionary?
+        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess,
+              let values = information as? [String: Any],
+              let entitlements = values[kSecCodeInfoEntitlementsDict as String] as? [String: Any] else { return [] }
+        return entitlements["com.apple.security.application-groups"] as? [String] ?? []
     }
-    
-    private func scanRunningProcesses(into apps: inout [String: InstalledApp]) {
-        let runningApps = NSWorkspace.shared.runningApplications
-        
-        for app in runningApps {
-            guard let bundleID = app.bundleIdentifier,
-                  let bundleURL = app.bundleURL else { continue }
-            
-            guard !InstalledAppScanner.isAppleOwned(bundleID: bundleID) else { continue }
-            
-            let appInfo = InstalledApp(
-                name: app.localizedName ?? bundleURL.deletingPathExtension().lastPathComponent,
-                bundleID: bundleID,
-                url: bundleURL,
-                version: nil
-            )
-            
-            apps[bundleID.lowercased()] = appInfo
-            let nameLower = appInfo.name.lowercased()
-            apps["name:\(nameLower)"] = appInfo
-            
-            let appNameKeywords = extractComponentKeywords(from: appInfo.name)
-            for keyword in appNameKeywords where keyword.count >= 3 {
-                apps["keyword:\(keyword)"] = appInfo
+
+    static func findHomebrew() -> URL? {
+        let fm = FileManager.default
+        for path in ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"] {
+            guard fm.isExecutableFile(atPath: path) else { continue }
+            let executable = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            let support = executable.deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("Library/Homebrew/brew.sh")
+            if fm.isReadableFile(atPath: support.path) { return executable }
+        }
+        return nil
+    }
+
+    static func lookup(_ identifier: String) -> InstalledApp? {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier),
+              FileManager.default.fileExists(atPath: url.path),
+              let bundle = Bundle(url: url),
+              bundle.bundleIdentifier?.lowercased() == identifier.lowercased() else { return nil }
+        return InstalledApp(name: url.deletingPathExtension().lastPathComponent, bundleID: identifier, url: url)
+    }
+
+    static func isAppleOwned(bundleID: String) -> Bool {
+        appleOwnedPrefixes.contains { bundleID.lowercased().hasPrefix($0.lowercased()) }
+    }
+
+    static func isAppleOwnedFolder(name: String) -> Bool {
+        appleOwnedFolderNames.contains { $0.lowercased() == name.lowercased() } || isAppleOwned(bundleID: name)
+    }
+}
+
+struct SigningIdentity: Hashable {
+    let identifier: String
+    let team: String
+
+    static func read(_ url: URL, verify: Bool = false) -> Self? {
+        var code: SecStaticCode?
+        var info: CFDictionary?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
+              SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let values = info as? [String: Any],
+              let identifier = values[kSecCodeInfoIdentifier as String] as? String,
+              let team = values[kSecCodeInfoTeamIdentifier as String] as? String,
+              !identifier.isEmpty, !team.isEmpty else { return nil }
+        if verify && SecStaticCodeCheckValidity(code, [], nil) != errSecSuccess { return nil }
+        return Self(identifier: identifier, team: team)
+    }
+}
+
+struct LocalIdentifierLinks {
+    let targets: [String: Set<String>]
+
+    init(_ text: String = "") {
+        var targets: [String: Set<String>] = [:]
+        for line in text.split(whereSeparator: \.isNewline) {
+            let pair = line.split(separator: "=", omittingEmptySubsequences: false)
+                .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            guard pair.count == 2, pair[0] != pair[1], pair.allSatisfy({
+                $0.contains(".") && $0.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || [45, 46, 95].contains($0) }
+            }) else { continue }
+            targets[pair[0], default: []].insert(pair[1])
+        }
+        self.targets = targets
+    }
+
+    func successors(of identifier: String) -> Set<String> {
+        let start = identifier.lowercased()
+        var visited: Set<String> = [start]
+        var pending = [start]
+        while let key = pending.popLast() {
+            for target in targets[key] ?? [] where visited.insert(target).inserted {
+                pending.append(target)
             }
-            
-            let bundleComponents = bundleID.components(separatedBy: ".")
-            for component in bundleComponents where component.count > 3 {
-                let componentLower = component.lowercased()
-                let skip = ["com", "org", "net", "app", "apps", "application"]
-                if !skip.contains(componentLower) {
-                    apps["keyword:\(componentLower)"] = appInfo
+        }
+        visited.remove(start)
+        return visited
+    }
+}
+
+struct OpenFileUse: Hashable {
+    let pid: Int
+    let command: String
+    let path: String
+
+    static func snapshot() -> [Self] {
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        process.arguments = ["-n", "-P", "-S", "2", "-F0pcfn", "-a", "-d", "0-65535"]
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return [] }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return parse(data)
+    }
+
+    static func parse(_ data: Data) -> [Self] {
+        var pid: Int?
+        var command = ""
+        var descriptor = false
+        var files: Set<Self> = []
+        for field in data.split(separator: 0) {
+            let bytes = field.drop(while: { $0 == 10 })
+            guard let kind = bytes.first, let value = String(bytes: bytes.dropFirst(), encoding: .utf8) else { continue }
+            switch kind {
+            case 112:
+                pid = Int(value)
+                command = ""
+                descriptor = false
+            case 99:
+                command = value
+            case 102:
+                descriptor = Int(value) != nil
+            case 110:
+                if descriptor, let pid, value.hasPrefix("/") {
+                    files.insert(Self(pid: pid, command: command, path: URL(fileURLWithPath: value).resolvingSymlinksInPath().path))
                 }
-            }
-            
-            scanAppBundleContents(bundleURL, mainApp: appInfo, into: &apps)
-        }
-    }
-    
-    private func scanReceiptsDirectory(into apps: inout [String: InstalledApp]) {
-        var receiptPaths = [
-            NSHomeDirectory() + "/Library/Receipts",
-        ]
-        
-        if hasAdminRights {
-            receiptPaths.append("/Library/Receipts")
-            receiptPaths.append("/var/db/receipts")
-            print("🔓 Scanning system receipts with admin rights")
-        }
-        
-        for receiptPath in receiptPaths {
-            guard FileManager.default.isReadableFile(atPath: receiptPath) else { continue }
-            
-            guard let receipts = try? FileManager.default.contentsOfDirectory(
-                at: URL(fileURLWithPath: receiptPath),
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-            
-            for receipt in receipts {
-                let name = receipt.deletingPathExtension().lastPathComponent
-                let nameLower = name.lowercased()
-                
-                if name.contains(".") {
-                    let components = name.components(separatedBy: ".")
-                    if components.count >= 2 {
-                        let dummyApp = InstalledApp(
-                            name: components.last ?? name,
-                            bundleID: name,
-                            url: receipt,
-                            version: nil
-                        )
-                        
-                        apps["receipt:\(nameLower)"] = dummyApp
-                        
-                        for component in components where component.count >= 3 {
-                            apps["receipt-component:\(component.lowercased())"] = dummyApp
-                        }
-                    }
-                }
+            default:
+                break
             }
         }
-    }
-    
-    private func scanApplicationSupportForAppTraces(into apps: inout [String: InstalledApp]) {
-        var appSupportPaths = [
-            NSHomeDirectory() + "/Library/Application Support",
-        ]
-        
-        if hasAdminRights {
-            appSupportPaths.append("/Library/Application Support")
-            print("🔓 Scanning system Application Support with admin rights")
-        }
-        
-        for supportPath in appSupportPaths {
-            guard FileManager.default.isReadableFile(atPath: supportPath) else { continue }
-            
-            guard let contents = try? FileManager.default.contentsOfDirectory(
-                at: URL(fileURLWithPath: supportPath),
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-            
-            for item in contents {
-                let name = item.lastPathComponent
-                let nameLower = name.lowercased()
-                
-                if InstalledAppScanner.isAppleOwnedFolder(name: name) { continue }
-                
-                for (key, app) in apps where !key.hasPrefix("appsupport:") {
-                    let appNameLower = app.name.lowercased()
-                    let bundleComponents = app.bundleID.components(separatedBy: ".")
-                    
-                    if nameLower.contains(appNameLower) || appNameLower.contains(nameLower) {
-                        apps["appsupport:\(nameLower)"] = app
-                        break
-                    }
-                    
-                    for component in bundleComponents where component.count > 4 {
-                        if nameLower.contains(component.lowercased()) {
-                            apps["appsupport:\(nameLower)"] = app
-                            break
-                        }
-                    }
-                }
-            }
-        }
-    }
-    
-    // MARK: - System Tools & Frameworks
-    
-    private func scanFrameworks(into apps: inout [String: InstalledApp]) {
-        let frameworkPaths = [
-            "/Library/Frameworks",
-            NSHomeDirectory() + "/Library/Frameworks",
-            "/System/Library/Frameworks",
-        ]
-        
-        for frameworkPath in frameworkPaths {
-            guard FileManager.default.isReadableFile(atPath: frameworkPath) else { continue }
-            guard let contents = try? FileManager.default.contentsOfDirectory(
-                at: URL(fileURLWithPath: frameworkPath),
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-            
-            for item in contents {
-                let name = item.deletingPathExtension().lastPathComponent
-                let nameLower = name.lowercased()
-                
-                if InstalledAppScanner.isAppleOwnedFolder(name: name) { continue }
-                
-                let frameworkApp = InstalledApp(
-                    name: name,
-                    bundleID: "framework.\(nameLower)",
-                    url: item,
-                    version: nil
-                )
-                
-                apps["framework:\(nameLower)"] = frameworkApp
-                
-                let keywords = extractComponentKeywords(from: name)
-                for keyword in keywords where keyword.count >= 3 {
-                    apps["keyword:\(keyword)"] = frameworkApp
-                }
-            }
-        }
-    }
-    
-    private func scanSystemTools(into apps: inout [String: InstalledApp]) {
-        let toolPaths = [
-            "/usr/local/bin",
-            "/usr/local/sbin",
-            "/opt",
-            "/opt/local/bin",
-            NSHomeDirectory() + "/.local/bin",
-        ]
-        
-        for toolPath in toolPaths {
-            guard FileManager.default.isReadableFile(atPath: toolPath) else { continue }
-            guard let contents = try? FileManager.default.contentsOfDirectory(
-                at: URL(fileURLWithPath: toolPath),
-                includingPropertiesForKeys: [.isExecutableKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-            
-            for item in contents {
-                let name = item.lastPathComponent
-                let nameLower = name.lowercased()
-                
-                guard nameLower.count > 2 else { continue }
-                
-                let skipTools = ["sh", "bash", "zsh", "ls", "cd", "rm", "cp", "mv", "cat", "echo"]
-                if skipTools.contains(nameLower) { continue }
-                
-                let toolApp = InstalledApp(
-                    name: name,
-                    bundleID: "tool.\(nameLower)",
-                    url: item,
-                    version: nil
-                )
-                
-                apps["tool:\(nameLower)"] = toolApp
-                apps["keyword:\(nameLower)"] = toolApp
-            }
-        }
-        
-        scanJavaInstallations(into: &apps)
-    }
-    
-    private func scanJavaInstallations(into apps: inout [String: InstalledApp]) {
-        let javaPaths = [
-            "/Library/Java/JavaVirtualMachines",
-            "/System/Library/Java/JavaVirtualMachines",
-            NSHomeDirectory() + "/Library/Java/JavaVirtualMachines",
-        ]
-        
-        var foundJava = false
-        
-        for javaPath in javaPaths {
-            guard FileManager.default.isReadableFile(atPath: javaPath) else { continue }
-            guard let contents = try? FileManager.default.contentsOfDirectory(
-                at: URL(fileURLWithPath: javaPath),
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-            
-            for jvm in contents {
-                let name = jvm.lastPathComponent
-                foundJava = true
-                
-                let javaApp = InstalledApp(
-                    name: "Java (\(name))",
-                    bundleID: "com.oracle.java",
-                    url: jvm,
-                    version: name
-                )
-                
-                apps["java"] = javaApp
-                apps["keyword:java"] = javaApp
-                apps["framework:java"] = javaApp
-                apps["tool:java"] = javaApp
-                apps["com.oracle.java"] = javaApp
-                
-                let nameLower = name.lowercased()
-                if nameLower.contains("jdk") {
-                    apps["keyword:jdk"] = javaApp
-                }
-                if nameLower.contains("jre") {
-                    apps["keyword:jre"] = javaApp
-                }
-            }
-        }
-        
-        if foundJava {
-            print("☕️ Java installation(s) found")
-        }
-    }
-    
-    private func scanHomebrewAndMacPorts(into apps: inout [String: InstalledApp]) {
-        let brewPaths = [
-            "/opt/homebrew/Cellar",  // Apple Silicon
-            "/usr/local/Cellar",     // Intel
-        ]
-        
-        for brewPath in brewPaths {
-            guard FileManager.default.isReadableFile(atPath: brewPath) else { continue }
-            guard let contents = try? FileManager.default.contentsOfDirectory(
-                at: URL(fileURLWithPath: brewPath),
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-            
-            for package in contents {
-                let name = package.lastPathComponent
-                let nameLower = name.lowercased()
-                
-                let brewApp = InstalledApp(
-                    name: name,
-                    bundleID: "brew.\(nameLower)",
-                    url: package,
-                    version: nil
-                )
-                
-                apps["brew:\(nameLower)"] = brewApp
-                apps["keyword:\(nameLower)"] = brewApp
-            }
-        }
-        
-        let portsPath = "/opt/local/var/macports/registry/portfiles"
-        if FileManager.default.isReadableFile(atPath: portsPath) {
-            if let contents = try? FileManager.default.contentsOfDirectory(
-                at: URL(fileURLWithPath: portsPath),
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles]
-            ) {
-                for package in contents {
-                    let name = package.lastPathComponent
-                    let nameLower = name.lowercased()
-                    
-                    let portApp = InstalledApp(
-                        name: name,
-                        bundleID: "macports.\(nameLower)",
-                        url: package,
-                        version: nil
-                    )
-                    
-                    apps["port:\(nameLower)"] = portApp
-                    apps["keyword:\(nameLower)"] = portApp
-                }
-            }
-        }
+        return files.sorted { ($0.path, $0.pid) < ($1.path, $1.pid) }
     }
 }
